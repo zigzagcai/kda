@@ -118,9 +118,11 @@ def test_stable_argsort_against_explicit_token_buckets(routes, experts, pattern)
         assert a.dtype == b.dtype and torch.equal(a, b)
 
 
-@pytest.mark.parametrize("bitmask", [False, True])
-def test_sort_launch_arguments_and_stream_cache(monkeypatch, tmp_path, bitmask):
+@pytest.mark.parametrize("mode", ["serial", "bitmask", "dynamic"])
+def test_sort_launch_arguments_and_stream_cache(monkeypatch, tmp_path, mode):
     torch = pytest.importorskip("torch")
+    bitmask = mode != "serial"
+    dynamic = mode == "dynamic"
     for name in ("flydsl", "flydsl.compiler", "kernels", "kernels.moe_sorting_kernel"):
         monkeypatch.setitem(sys.modules, name, ModuleType(name))
     compiler = sys.modules["flydsl.compiler"]
@@ -147,10 +149,14 @@ def test_sort_launch_arguments_and_stream_cache(monkeypatch, tmp_path, bitmask):
     )
     entry = DEMO / "kernel.py"
     if bitmask:
-        device, source = EXPORT["_bitmask_sort"](_pinned_scan(), entry.read_bytes())
+        device, source = EXPORT["_bitmask_sort"](
+            _pinned_scan(), entry.read_bytes(), dynamic=dynamic
+        )
         assert b"UniversalAtomicOr" in device and b"atomic_or(" not in device
         assert b"from aiter" not in device and b"import aiter" not in device
         assert device.count(b"test scan marker") == 1
+        assert device.count(b"index < n * fx.Int32(K)") == (2 if dynamic else 0)
+        assert device.count(b"zty_dyn_") == (3 if dynamic else 0)
         entry = tmp_path / "kernel.py"
         entry.write_bytes(source)
     run = runpy.run_path(str(entry))["run"]
@@ -164,7 +170,7 @@ def test_sort_launch_arguments_and_stream_cache(monkeypatch, tmp_path, bitmask):
             is_cuda=True,
             data_ptr=lambda: 4096,
             is_contiguous=lambda: True,
-            new_empty=lambda n: object(),
+            new_empty=lambda n: SimpleNamespace(length=n),
             new_full=lambda shape, value: object(),
             new_zeros=lambda n: object(),
         )
@@ -172,7 +178,10 @@ def test_sort_launch_arguments_and_stream_cache(monkeypatch, tmp_path, bitmask):
     def args(n, k):
         return tensor((n, k), torch.int32), tensor((n, k), torch.float32)
 
-    for shape in ((0, 16), (12288, 16), (16384, 8), (32768, 9)):
+    bad = [(0, 16), (-1, 9), (16384, 8), (16385, 9)]
+    if not dynamic:
+        bad.append((12288, 16))
+    for shape in bad:
         with pytest.raises(ValueError, match="expected"):
             run(*args(*shape))
     ids, weights = args(8192, 16)
@@ -188,7 +197,7 @@ def test_sort_launch_arguments_and_stream_cache(monkeypatch, tmp_path, bitmask):
             assert call[0] is ids and call[1 if bitmask else 2] is weights
             assert all(a is b for a, b in zip(out, call[3:7], strict=True))
             if bitmask:
-                assert len(call) == 8 and call[-1] is stream
+                assert call[7:] == ((n, stream) if dynamic else (stream,))
                 assert builds[-1] == {"num_experts": e, "topk": k, "tokens": n}
                 continue
             mesh = e * n // 4
@@ -213,6 +222,43 @@ def test_sort_launch_arguments_and_stream_cache(monkeypatch, tmp_path, bitmask):
     assert launches[-1][-1] is stream
     if bitmask:
         assert last[2] is not launches[-1][2]  # Fresh device workspace.
+    if dynamic:
+        # Cross bucket boundaries in both directions, including a partial
+        # tile after an earlier launch filled the same entire bucket.
+        for k, e in ((16, 896), (9, 385)):
+            for n, capacity in (
+                (1, 2048),
+                (2048, 2048),
+                (2049, 4096),
+                (4097, 8192),
+                (8193, 16384),
+                (12288, 16384),
+                (4096, 4096),
+                (31, 2048),
+            ):
+                ids, weights = args(n, k)
+                result = run(ids, weights)
+                call = launches[-1]
+                assert call[0] is ids and call[1] is weights
+                assert call[2].length == 2 * (capacity // 32) * e + e
+                assert call[7:] == (n, stream)
+                tiles = n * k // 32 + e
+                assert [t.length for t in result] == [32 * tiles, 32 * tiles, tiles, 2]
+        assert len(builds) == 8
+        assert {(b["topk"], b["tokens"]) for b in builds} == {
+            (k, t) for k in (9, 16) for t in (2048, 4096, 8192, 16384)
+        }
+
+
+@pytest.mark.parametrize(("k", "e"), [(9, 385), (16, 896)])
+def test_dynamic_padding_fits_and_every_tail_element_has_a_writer(k, e):
+    for n in range(1, 16385):
+        groups = max(2048, 1 << (n - 1).bit_length()) // 32
+        rows = (n * k // 32 + e) * 32
+        # A distinct pick per expert and token means no expert needs
+        # more than 512 tiles. Each expert can add at most 31 pad rows.
+        assert (n + 31) // 32 <= groups <= 512
+        assert n * k + 31 * e <= rows <= n * k + groups * 512
 
 
 def _pinned_scan():
@@ -265,7 +311,7 @@ def test_replay_multifile_sort_edits_and_reject_partial_or_ambiguous_changes(
             edited(package, path.name, expected)
 
 
-@pytest.mark.parametrize("mode", ["parallel", "reviewed", "bitmask"])
+@pytest.mark.parametrize("mode", ["parallel", "reviewed", "bitmask", "dynamic"])
 def test_bench_resolves_the_intended_sorter(mode, tmp_path, monkeypatch):
     pytest.importorskip("torch")
     monkeypatch.syspath_prepend(str(ROOT))
@@ -316,3 +362,9 @@ def test_bench_checks_signed_zero_and_unused_capacity(monkeypatch):
     got[1][n - 64] = 0.0
     with pytest.raises(ValueError, match="output 1"):
         probe["check"]("aiter", got, ref, "signed zero", n)
+    ref = probe["cases"].oracle(ids[:-1], weights[:-1])
+    n = ref[3][0].item()
+    trimmed = probe["valid_prefix"](ref, len(ref[2]) * 32)
+    probe["check"]("dynamic", trimmed, ref, "partial tile", n)
+    with pytest.raises(ValueError, match="output 0"):
+        probe["check"]("dynamic", ref, ref, "excess rows", n)

@@ -67,17 +67,17 @@ def _compile_moe_sorting_multiphase(*, num_experts, topk, tokens):
     K = topk
     G = tokens // 32
     BLOCK = 512
-    ROWS = tokens * K + 32 * E
+    ${row_constant}
     SPAN = E * G
     BASE = 2 * SPAN
     EXPERTS = 1024
-    if (E, K) not in ((385, 9), (896, 16)) or tokens not in (8192, 16384):
+    if (E, K) not in ((385, 9), (896, 16)) or tokens not in ${capacities}:
         raise ValueError("expected the prefill sort layout")
 
     # One workgroup per 32 tokens. Every (expert, token) pair is unique.
     # The slot remains available in ids, only membership needs to be stored.
-    @flyc.kernel(name=f"zty_masks_e{E}_g{G}", known_block_size=[BLOCK, 1, 1])
-    def make_masks(ids: fx.Tensor, workspace: fx.Tensor):
+    @flyc.kernel(name=f"zty_${prefix}masks_e{E}_g{G}", known_block_size=[BLOCK, 1, 1])
+    def make_masks(ids: fx.Tensor, workspace: fx.Tensor${length_param}):
         group = gpu.block_idx.x
         tid = gpu.thread_idx.x
         zero = fx.Int32(0)
@@ -85,7 +85,7 @@ def _compile_moe_sorting_multiphase(*, num_experts, topk, tokens):
         ws_r = fx.get_iter(workspace)
         masks, _ = _storage()
         valid = tid < fx.Int32(32 * K)
-        index = group * fx.Int32(32 * K) + tid
+        index = group * fx.Int32(32 * K) + tid${bound}
         e = _load(ids_r, valid.select(index, zero))
         for j in range_constexpr((E + BLOCK - 1) // BLOCK):
             _lds_store_raw(masks, zero, tid + fx.Int32(j * BLOCK))
@@ -101,7 +101,7 @@ def _compile_moe_sorting_multiphase(*, num_experts, topk, tokens):
 
     # One workgroup per expert. Write the number of preceding picks in
     # groups of 32 columns, so adjacent lanes write contiguous words.
-    @flyc.kernel(name=f"zty_mask_counts_e{E}_g{G}", known_block_size=[G, 1, 1])
+    @flyc.kernel(name=f"zty_${prefix}mask_counts_e{E}_g{G}", known_block_size=[G, 1, 1])
     def count_masks(workspace: fx.Tensor):
         expert = gpu.block_idx.x
         tid = gpu.thread_idx.x
@@ -124,7 +124,7 @@ def _compile_moe_sorting_multiphase(*, num_experts, topk, tokens):
     # Each 32-token workgroup reconstructs all expert bases with one
     # scan of 512 pairs. The rank within an expert is the sum of the
     # earlier groups and the popcount of lower bits in this group.
-    @flyc.kernel(name=f"zty_mask_scatter_e{E}_g{G}", known_block_size=[BLOCK, 1, 1])
+    @flyc.kernel(name=f"zty_${prefix}mask_scatter_e{E}_g{G}", known_block_size=[BLOCK, 1, 1])
     def scatter_masks(
         ids: fx.Tensor,
         weights: fx.Tensor,
@@ -132,7 +132,7 @@ def _compile_moe_sorting_multiphase(*, num_experts, topk, tokens):
         packed: fx.Tensor,
         values: fx.Tensor,
         tiles: fx.Tensor,
-        counts: fx.Tensor,
+        counts: fx.Tensor${length_param},
     ):
         group = gpu.block_idx.x
         tid = gpu.thread_idx.x
@@ -147,7 +147,7 @@ def _compile_moe_sorting_multiphase(*, num_experts, topk, tokens):
         counts_r = fx.get_iter(counts)
         starts, scratch = _storage()
         valid = tid < fx.Int32(32 * K)
-        index = group * fx.Int32(32 * K) + tid
+        index = group * fx.Int32(32 * K) + tid${bound}
         raw = _load(ids_r, valid.select(index, zero))
         weight = _load(weights_r, valid.select(index, zero))
         live = valid & (raw >= zero) & (raw < fx.Int32(E))
@@ -195,17 +195,17 @@ def _compile_moe_sorting_multiphase(*, num_experts, topk, tokens):
         # Distribute the unused output tail over all workgroups. Each
         # expert belongs to exactly one workgroup for padding and tile
         # IDs. An expert has at most 16384 / 32 = 512 tiles.
-        sentinel = fx.Int32((K << 24) | tokens)
+        sentinel = ${sentinel}
         total = _lds_load_raw(starts, fx.Int32(EXPERTS))
         if (tid == zero) & (group == zero):
             _store(total, counts_r, zero)
-            _store(fx.Int32(tokens), counts_r, one)
-        tail = group * fx.Int32(BLOCK) + tid
-        if total + tail < fx.Int32(ROWS):
+            _store(${length}, counts_r, one)
+        tail = group * fx.Int32(BLOCK) + tid${tile_count}
+        if total + tail < ${row_limit}:
             _store(sentinel, packed_r, total + tail)
             _store(fx.Float32(0.0), values_r, total + tail)
         tile_end = (total >> fx.Int32(5)) + tail
-        if tile_end < fx.Int32(ROWS // 32):
+        if tile_end < ${tile_limit}:
             _store(fx.Int32(-1), tiles_r, tile_end)
 
         for j in range_constexpr((E + G - 1) // G):
@@ -228,14 +228,14 @@ def _compile_moe_sorting_multiphase(*, num_experts, topk, tokens):
         packed: fx.Tensor,
         values: fx.Tensor,
         tiles: fx.Tensor,
-        counts: fx.Tensor,
+        counts: fx.Tensor${length_param},
         stream: fx.Stream,
     ):
-        make_masks(ids, workspace).launch(
+        make_masks(ids, workspace${length_arg}).launch(
             grid=(G, 1, 1), block=(BLOCK, 1, 1), stream=stream
         )
         count_masks(workspace).launch(grid=(E, 1, 1), block=(G, 1, 1), stream=stream)
-        scatter_masks(ids, weights, workspace, packed, values, tiles, counts).launch(
+        scatter_masks(ids, weights, workspace, packed, values, tiles, counts${length_arg}).launch(
             grid=(G, 1, 1), block=(BLOCK, 1, 1), stream=stream
         )
 

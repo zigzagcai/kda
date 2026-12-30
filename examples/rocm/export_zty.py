@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from string import Template
 
 REVISION = "c9e477e59005a72915c7d3b779761ee6c25bb489"
 ROOT = Path(__file__).resolve().parent
@@ -411,7 +412,9 @@ def _sort_body(data: bytes, *, parallel: bool) -> bytes:
     return s.encode()
 
 
-def _bitmask_sort(original: bytes, host: bytes) -> tuple[bytes, bytes]:
+def _bitmask_sort(
+    original: bytes, host: bytes, *, dynamic: bool = False
+) -> tuple[bytes, bytes]:
     """Use the pinned wave scan with a compact per-32-token bitmap."""
     text = original.decode()
     scan = _section(
@@ -421,30 +424,73 @@ def _bitmask_sort(original: bytes, host: bytes) -> tuple[bytes, bytes]:
         label="sort",
     )
     folder = ROOT / "zty_moe_sort"
-    template = (folder / "bitmask.py.in").read_text()
+    # Keep the fixed-length launch ABI and submission bytes stable. In the
+    # runtime variant only the workspace and grids depend on the bucket.
+    # All input accesses and the output limits use the actual token count.
+    arg = ", n" if dynamic else ""
+    template = Template((folder / "bitmask.py.in").read_text()).substitute(
+        prefix="dyn_" if dynamic else "",
+        capacities=(2048, 4096, 8192, 16384) if dynamic else (8192, 16384),
+        length_param=", n: fx.Int32" if dynamic else "",
+        length_arg=arg,
+        length="n" if dynamic else "fx.Int32(tokens)",
+        row_constant=(
+            "# The smallest grid has 64 * 512 lanes for at most 32 * E tail rows."
+            if dynamic
+            else "ROWS = tokens * K + 32 * E"
+        ),
+        bound="\n        valid = valid & (index < n * fx.Int32(K))" if dynamic else "",
+        sentinel="fx.Int32(K << 24) | n" if dynamic else "fx.Int32((K << 24) | tokens)",
+        tile_count=(
+            "\n        capacity = (n * fx.Int32(K) >> fx.Int32(5)) + fx.Int32(E)"
+            if dynamic
+            else ""
+        ),
+        row_limit="capacity * fx.Int32(32)" if dynamic else "fx.Int32(ROWS)",
+        tile_limit="capacity" if dynamic else "fx.Int32(ROWS // 32)",
+    )
     marker = "# The exporter inserts the pinned DPP and cross-wave scan here."
-    start = b"    mesh = e * n // 4\n"
-    if template.count(marker) != 1 or host.count(start) != 1:
+    start = b"    rows = n * k + 32 * e\n    mesh = e * n // 4\n"
+    layout = "tokens not in (8192, 16384)"
+    if (
+        template.count(marker) != 1
+        or host.count(start) != 1
+        or host.count(layout.encode()) != 1
+    ):
         raise ValueError("unexpected bitmask template")
     notice = text[: text.index('"""MoE token sorting kernel')]
     device = notice + template.replace(marker, "WARP_SIZE = 64\n" + scan.rstrip())
-    entry = (
-        host[: host.index(start)]
-        + (folder / "bitmask_host.py.in").read_bytes().split(b"\n\n", 1)[1]
+    entry = host[: host.index(start)].decode()
+    if dynamic:
+        entry = entry.replace(layout, "not 1 <= tokens <= 16384").replace(
+            "8192 or 16384 tokens", "1..16384 tokens"
+        )
+    launch = (folder / "bitmask_host.py.in").read_text().split("\n\n", 1)[1]
+    entry += Template(launch).substitute(
+        limits=(
+            "capacity = max(2048, 1 << (n - 1).bit_length())\n"
+            "    rows = (n * k // 32 + e) * 32"
+            if dynamic
+            else "rows = n * k + 32 * e"
+        ),
+        capacity="capacity" if dynamic else "n",
+        length_arg=arg,
     )
     compile(device, SORT_MODULE, "exec")
     compile(entry, "kernel.py", "exec")
-    return device.encode(), entry
+    return device.encode(), entry.encode()
 
 
 def export_sort(checkout: Path, solution: Path, mode: str = "serial") -> None:
-    if mode not in ("serial", "parallel", "bitmask", "reviewed"):
-        raise ValueError("expected serial, parallel, bitmask or reviewed expert scan")
+    if mode not in ("serial", "parallel", "bitmask", "dynamic", "reviewed"):
+        raise ValueError(
+            "expected serial, parallel, bitmask, dynamic or reviewed expert scan"
+        )
     blobs = _pinned(checkout, SORT_FILES)
     blobs["kernel.py"] = (ROOT / "zty_moe_sort/kernel.py").read_bytes()
-    if mode == "bitmask":
+    if mode in ("bitmask", "dynamic"):
         blobs[SORT_MODULE], blobs["kernel.py"] = _bitmask_sort(
-            blobs[SORT_MODULE], blobs["kernel.py"]
+            blobs[SORT_MODULE], blobs["kernel.py"], dynamic=mode == "dynamic"
         )
     else:
         blobs[SORT_MODULE] = _sort_body(blobs[SORT_MODULE], parallel=mode == "parallel")
@@ -619,7 +665,7 @@ def main(argv=None):
     )
     optimization.add_argument(
         "--moe-sort",
-        choices=("serial", "parallel", "bitmask", "reviewed"),
+        choices=("serial", "parallel", "bitmask", "dynamic", "reviewed"),
         help="stable 32-row expert grouping for 385 or 896 experts",
     )
     args = parser.parse_args(argv)

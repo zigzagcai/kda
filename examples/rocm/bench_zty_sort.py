@@ -21,7 +21,32 @@ SERIAL = "a9ea03dc133a86504d2364858623acc4b51f28f97647a4d0bab55b19d71fefd4"
 PARALLEL = "cb58e7f7a05f43c830eea8c6083fc99d43e2636941e716c7bf31949fce13a506"
 REVIEWED = "c91c5c395eae52408932538b13f9f21c69560cc2e16171e411473eb217082017"
 BITMASK = "cdf40dad5523ef4c6e246a64ef6cabf870003e7d920ade1b0d073fadbff23004"
-DIGESTS = {"parallel": PARALLEL, "bitmask": BITMASK, "reviewed": REVIEWED}
+DYNAMIC = "a1479404b8fe0a3eccccf9dfc4ab7c837041563a43b6c3a89c163d053402b7d2"
+DIGESTS = {
+    "parallel": PARALLEL,
+    "bitmask": BITMASK,
+    "dynamic": DYNAMIC,
+    "reviewed": REVIEWED,
+}
+LENGTHS = (
+    1,
+    31,
+    32,
+    33,
+    2047,
+    2048,
+    2049,
+    4095,
+    4096,
+    4097,
+    8191,
+    8192,
+    8193,
+    12288,
+    16291,
+    16383,
+    16384,
+)
 
 
 def aiter_sort(ids, weights):
@@ -45,8 +70,8 @@ def load(serial, alternate, mode):
     _verify(alternate, DIGESTS[mode])
     if serial is not None:
         _verify(serial, SERIAL)
-    elif mode != "bitmask":
-        raise ValueError("the AITER comparison uses the portable bitmask export")
+    elif mode not in ("bitmask", "dynamic"):
+        raise ValueError("the AITER comparison uses a portable bitmask export")
     if any(n == "kernels" or n.startswith("kernels.") for n in sys.modules):
         raise ValueError("start with a fresh Python process")
     sys.path.insert(0, str(serial or alternate))
@@ -100,6 +125,9 @@ def check(name, got, expected, label, rows):
     # All KDA exports additionally promise to initialize this entire tail.
     if name == "aiter":
         got, expected = valid_prefix(got, rows), valid_prefix(expected, rows)
+    elif name == "dynamic":
+        # The reference has up to 31 extra slots beyond the last full tile.
+        expected = valid_prefix(expected, len(expected[2]) * 32)
     same(got, expected, name + " " + label)
 
 
@@ -123,9 +151,11 @@ def exercise(modules, shape, dev, index, seed, replays):
     n, k = shape
     for name, mod in modules.items():
         check(name, mod.run(*args), ref, "first launch", ref[3][0].item())
-        if "serial" in modules:
+        if "serial" in modules or (name == "dynamic" and "aiter" not in modules):
             factory = mod._compile_moe_sorting_multiphase
             options = {"tokens": n} if name in ("bitmask", "reviewed") else {}
+            if name == "dynamic":
+                options["tokens"] = max(2048, 1 << (n - 1).bit_length())
             keys[name] = factory(
                 num_experts=896 if k == 16 else 385, topk=k, **options
             ).manager_key
@@ -165,7 +195,9 @@ def exercise(modules, shape, dev, index, seed, replays):
                 graph.replay()
                 check(name, out, expected, f"{pattern} replay {j}", padded[pattern])
             same(args, fresh, f"{name} inputs")
-    if padded["hot"] != n * k or padded["original"] <= padded["hot"]:
+    if padded["hot"] != (n + 31) // 32 * 32 * k or (
+        n > 1 and padded["original"] <= padded["hot"]
+    ):
         raise ValueError("route replacement did not exercise padding")
     side = torch.cuda.Stream(device=dev)
     side.wait_stream(torch.cuda.current_stream(dev))
@@ -174,8 +206,10 @@ def exercise(modules, shape, dev, index, seed, replays):
             check(name, mod.run(*args), ref, "stream change", padded["original"])
     torch.cuda.current_stream(dev).wait_stream(side)
     arms = {name: mod.run for name, mod in modules.items()}
-    arms["repeat"] = arms["serial" if "serial" in arms else "aiter"]
-    raw, med = _interleaved(arms, args, dev, index, seed % 2)
+    raw, med = {}, {}
+    if len(arms) > 1:
+        arms["repeat"] = arms["serial" if "serial" in arms else "aiter"]
+        raw, med = _interleaved(arms, args, dev, index, seed % 2)
     same(args, original, "timed inputs")
     return {
         "shape": shape,
@@ -201,13 +235,18 @@ def main():
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--seed-base", type=int, default=551749)
     cli.add_argument("--replays", type=int, default=32)
+    cli.add_argument(
+        "--sweep", action="store_true", help="exercise dynamic bucket boundaries"
+    )
     opts = cli.parse_args()
     if opts.out.exists() or opts.replays < 1 or not 0 <= opts.seed_base < 2**63:
         cli.error(
             "expected a new output, positive replay count and nonnegative 63-bit seed"
         )
-    if opts.aiter and opts.mode != "bitmask":
-        cli.error("use --mode bitmask for the AITER comparison")
+    if opts.aiter and opts.mode not in ("bitmask", "dynamic"):
+        cli.error("use --mode bitmask or dynamic for the AITER comparison")
+    if opts.sweep and opts.mode != "dynamic":
+        cli.error("use --mode dynamic with --sweep")
     if not rocm.enabled(torch) or torch.cuda.device_count() != 1:
         cli.error("select one assigned MI355X by UUID")
     props = torch.cuda.get_device_properties(0)
@@ -229,11 +268,19 @@ def main():
     dev = torch.device("cuda:0")
     rows = []
     with torch.cuda.stream(torch.cuda.Stream(device=dev)):
-        for i, shape in enumerate(cases.SHAPES):
-            seed = opts.seed_base + 32 * opts.index + 8 * i
-            row = exercise(modules, shape, dev, opts.index, seed, opts.replays)
+        shapes = cases.SHAPES
+        if opts.sweep:
+            shapes = tuple((n, k) for k in (16, 9) for n in LENGTHS)
+        for i, shape in enumerate(shapes):
+            seed = opts.seed_base + 8 * (len(shapes) * opts.index + i)
+            selected = modules
+            if "serial" in modules and shape not in cases.SHAPES:
+                selected = {"dynamic": modules["dynamic"]}
+            row = exercise(selected, shape, dev, opts.index, seed, opts.replays)
             rows.append(row)
             print(shape, row["median_ms"], flush=True)
+        if opts.sweep and len(modules["dynamic"]._local.handles) != 8:
+            raise ValueError("expected four cached launches for each route count")
     torch.cuda.synchronize()
     report = {
         "baseline": "aiter" if opts.aiter else "serial",
