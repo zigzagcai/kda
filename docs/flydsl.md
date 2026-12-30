@@ -10,6 +10,7 @@ their declared languages and dependencies.
 | Example | What the candidate does | Timed baseline |
 | --- | --- | --- |
 | [residual_pair](../examples/rocm/residual_pair) | Fuse two BF16 additions with intermediate rounding | PyTorch |
+| [kimi_k31_reduce](../examples/rocm/kimi_k31_reduce) | Accumulate 16 preweighted BF16 expert outputs of width 3584 in FP32 | Independent Triton implementation |
 | [kimi_mxfp4](../examples/rocm/kimi_mxfp4) | Decode packed E2M1 values, scatter by inverse index and reduce nine weighted routes | Independent Triton implementation |
 | [kimi_moe](../examples/rocm/kimi_moe) | Run routing sort, quantization, two projections, gated SiLU and scatter/reduce | Synchronized FlyDSL implementation exported directly from the pinned commit |
 
@@ -19,6 +20,13 @@ size 512, 385 experts including one shared expert and nine routes. Both
 use synthetic inputs. Kimi-K3.1-Pro has different expert counts, routing
 and intermediate dimensions. These numbers describe the branch's kernels
 only. Use the actual checkpoint and its own operators to evaluate a model.
+
+The separate `kimi_k31_reduce` task uses the dense BF16 reduction observed
+in a TP8 DCP8 prefill trace of [Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro/tree/c51ef0766d2cef8b78c972f97710245f9866c939).
+The routed dimension is 3584 and 16 of 896 experts are selected per token.
+The input to this epilogue already incorporates the route weights. Its
+two shared experts run on another path. The test recreates the observed
+shapes with synthetic data.
 
 ## Build the pinned worker
 
@@ -104,6 +112,7 @@ export PY="$KDA/.venv/bin/python"
 export DEMO="$KDA/examples/rocm"
 "$PY" "$DEMO/judge.py" "$WORK/residual" --language flydsl
 "$PY" "$DEMO/judge.py" "$WORK/eager" --language flydsl --mode eager
+"$PY" "$DEMO/judge.py" "$WORK/k31" --task kimi_k31_reduce
 
 "$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/scatter"
 "$PY" "$DEMO/judge.py" "$WORK/scatter-score" \
@@ -156,6 +165,34 @@ docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
   -v "$WORK/moe:/solution:ro" -v "$WORK/probe:/out" \
   --entrypoint /opt/kda/.venv/bin/python kda:rocm-flydsl \
   /demo/bench_zty_moe.py /solution --seed 91002 --balanced --out /out/check.json
+```
+
+## Check the Kimi-K3.1-Pro reduction against AITER
+
+The [reduction probe](../examples/rocm/bench_k31_reduce.py) checks the
+[FlyDSL kernel](../examples/rocm/kimi_k31_solution/kernel.py) and Triton
+baseline against 16 sequential PyTorch FP32 additions and a single BF16
+conversion. It verifies eager outputs and replays a graph twice after
+changing the input, including cancellation and signed zero. The optional
+`--aiter` uses the serving image's `_run_moe_reduction` with no mask,
+dropped routes or extra weights. This is an internal AITER API tested
+at `6f76d6716f5d2cd5a73bcf2debcf2218f3995557` with FlyDSL 0.6.0.
+
+Use the same assigned MI355X and `render` variable as above. To test the
+pinned 0.2.2 worker, replace `/opt/venv/bin/python` with
+`/opt/kda/.venv/bin/python`, set the image to `kda:rocm-flydsl`, omit
+`--aiter` and choose a fresh output directory.
+
+```bash
+mkdir "$WORK/reduce"
+docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
+  --device /dev/kfd --device "$render" --user "$(id -u):$(id -g)" \
+  --group-add "$(stat -c %g "$render")" --group-add "$(stat -c %g /dev/kfd)" \
+  -e ROCR_VISIBLE_DEVICES -e KDA_GPU_BACKEND -e HOME=/out -e PYTHONPATH=/kda/src \
+  -e FLYDSL_RUNTIME_CACHE_DIR=/out/flycache -e AITER_JIT_DIR=/out/aiter \
+  -v "$KDA/src:/kda/src:ro" -v "$DEMO:/demo:ro" -v "$WORK/reduce:/out" \
+  --entrypoint /opt/venv/bin/python "$ROCM_IMAGE" \
+  /demo/bench_k31_reduce.py --seed 730324 --aiter --out /out/check.json
 ```
 
 ## Stage a development cell
@@ -228,6 +265,27 @@ The non-root agent image passed both development workloads on one GPU.
 In the standard uv worker the full task scored 1.004× against the same
 implementation, the judge rejected the all-zero candidate, scatter
 scored 3.398× and the residual scored 1.133×.
+
+The separate Kimi-K3.1-Pro reduction passed the standard judge in both
+graph and eager mode. The geometric means against Triton were 1.206×
+and 1.185×, respectively. A candidate rounding after each addition was
+rejected. In two independent runs we used four MI355X cards per compiler
+version, with AITER on the four 0.6.0 cards. All 480 output comparisons
+per run were bitwise identical to the PyTorch reference. Each run used
+eight sizes per card. The first used development code with seeds
+720321–720328, the second used the published probe with seeds 730320–730327.
+
+| Prefill tokens | FlyDSL | Second run, µs | Speedup over Triton, runs 1 / 2 | Speedup over AITER, runs 1 / 2 |
+| ---: | --- | ---: | ---: | ---: |
+| 8192 | 0.2.2 | 181.322 | 1.203× / 1.196× | — |
+| 16384 | 0.2.2 | 361.124 | 1.055× / 1.073× | — |
+| 8192 | 0.6.0 | 178.212 | 1.203× / 1.200× | 1.211× / 1.214× |
+| 16384 | 0.6.0 | 359.204 | 1.041× / 1.069× | 1.054× / 1.078× |
+
+The probe uses five rounds of 12 timed replays per implementation, each
+with three warmups. Order rotates between rounds. Times and ratios are
+medians across cards after calculating each card's median time and ratio.
+These isolated measurements exclude both GEMMs and communication.
 
 The exported full implementation SHA-256 was
 `d51ab3a5a771a54c4bd72ec7965b142e7c0bcfc007587341df3378eb76dc7c75`.
