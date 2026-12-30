@@ -122,6 +122,29 @@ def inputs(seed, device, balanced):
     return (x, a, b, ids, weights, sa, sb), (first, second)
 
 
+def check_reference(actual, expected):
+    """Compare the full FlyDSL output with a separately quantized PyTorch run."""
+    if actual.shape != expected.shape or actual.dtype != expected.dtype:
+        raise ValueError("invalid MoE reference shape or dtype")
+    actual, expected = actual.float(), expected.float()
+    delta = actual - expected
+    # Block-scale changes near FP4 rounding boundaries can affect entire groups.
+    # Report both errors. The scored task separately checks exact agreement with the pinned implementation.
+    dot = (actual * expected).sum(dtype=torch.float64)
+    a_norm = actual.square().sum(dtype=torch.float64).sqrt()
+    b_norm = expected.square().sum(dtype=torch.float64).sqrt()
+    metrics = {
+        "checked_rows": len(actual),
+        "cosine": (dot / (a_norm * b_norm)).item(),
+        "relative_l2": (delta.square().sum(dtype=torch.float64).sqrt() / b_norm).item(),
+        "max_abs": delta.abs().max().item(),
+        "different_elements": torch.count_nonzero(delta).item(),
+    }
+    if not (metrics["cosine"] >= 0.99999 and metrics["relative_l2"] <= 0.003):
+        raise ValueError(f"PyTorch full check failed: {metrics}")
+    return metrics
+
+
 @torch.inference_mode()
 def probe(fn, seed, device, *, balanced=False):
     args, matrices = inputs(seed, device, balanced)
@@ -133,7 +156,7 @@ def probe(fn, seed, device, *, balanced=False):
         or not torch.isfinite(output).all().item()
     ):
         raise ValueError("invalid full MoE output")
-    expected = reference(x, ids, weights, *matrices).float()
+    expected = reference(x, ids, weights, *matrices)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=torch.cuda.current_stream(device)):
         replayed = fn(*args)
@@ -145,29 +168,14 @@ def probe(fn, seed, device, *, balanced=False):
             raise ValueError(
                 f"graph replay {iteration} differs from eager in {changed} elements"
             )
-    actual = replayed.float()
-    delta = actual - expected
-    # Block-scale changes near FP4 rounding boundaries can affect entire groups.
-    # Report both errors. Only the dedicated scatter task checks exact equality.
-    dot = (actual * expected).sum(dtype=torch.float64)
-    a_norm = actual.square().sum(dtype=torch.float64).sqrt()
-    b_norm = expected.square().sum(dtype=torch.float64).sqrt()
-    metrics = {
-        "checked_rows": len(actual),
-        "checked_replays": replays,
-        "balanced": balanced,
-        "cosine": (dot / (a_norm * b_norm)).item(),
-        "relative_l2": (delta.square().sum(dtype=torch.float64).sqrt() / b_norm).item(),
-        "max_abs": delta.abs().max().item(),
-        "different_elements": torch.count_nonzero(delta).item(),
-    }
-    if not (metrics["cosine"] >= 0.999 and metrics["relative_l2"] <= 0.03):
-        raise ValueError(f"PyTorch full check failed: {metrics}")
+    metrics = check_reference(replayed, expected)
     samples = hip_timer.time_reference(
         torch, device, fn, args, warmup=3, iters=21, graph=True, keep_busy=False
     )
     return dict(
         seed=seed,
+        checked_replays=replays,
+        balanced=balanced,
         tokens=M,
         experts=EXPERTS,
         routes=ROUTES,

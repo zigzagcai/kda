@@ -425,3 +425,13 @@ def test_zty_export_binds_the_commit_and_skips_benchmark_scripts(tmp_path, monke
     assert "solution/kernel.py" in paths
     with pytest.raises(FileExistsError):
         script["export"](tmp_path, solution)
+    assert script["SCATTER"] in (solution / "kernel.py").read_text()
+    with pytest.raises(ValueError, match="named kimi_moe"):
+        script["export_moe_task"](tmp_path, tmp_path / "wrong")
+    full = tmp_path / "kimi_moe"
+    script["export_moe_task"](tmp_path, full)
+    task = Task.load(full, language="flydsl")
+    assert task.runtime_image == "kda:rocm-flydsl"
+    assert task.spec.workspace.baseline == "baseline"
+    assert script["FULL_MOE"] in (full / "baseline/kernel.py").read_text()
+    assert (full / "oracle.py").is_file()

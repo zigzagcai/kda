@@ -65,3 +65,7 @@ def test_reference_routes_and_empty_expert():
     )
     expected = torch.tensor([[1.6875], [1.875]], dtype=torch.bfloat16).expand_as(x)
     assert actual.dtype == expected.dtype and torch.equal(actual, expected)
+    assert probe["check_reference"](actual, expected)["different_elements"] == 0
+    for wrong in (actual.float(), actual[:1], -actual, actual * float("nan")):
+        with pytest.raises(ValueError):
+            probe["check_reference"](wrong, expected)
