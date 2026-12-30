@@ -129,7 +129,7 @@ def check_reference(actual, expected):
     actual, expected = actual.float(), expected.float()
     delta = actual - expected
     # Block-scale changes near FP4 rounding boundaries can affect entire groups.
-    # Report both errors. The scored task separately checks exact agreement with the pinned implementation.
+    # The scored task separately checks exact agreement with the pinned baseline.
     dot = (actual * expected).sum(dtype=torch.float64)
     a_norm = actual.square().sum(dtype=torch.float64).sqrt()
     b_norm = expected.square().sum(dtype=torch.float64).sqrt()
@@ -160,6 +160,8 @@ def probe(fn, seed, device, *, balanced=False):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=torch.cuda.current_stream(device)):
         replayed = fn(*args)
+    if replayed.data_ptr() == output.data_ptr():
+        raise ValueError("replay aliased the eager output")
     replays = 32
     for iteration in range(replays):
         graph.replay()
@@ -172,6 +174,16 @@ def probe(fn, seed, device, *, balanced=False):
     samples = hip_timer.time_reference(
         torch, device, fn, args, warmup=3, iters=21, graph=True, keep_busy=False
     )
+    # Exercise stale-pointer and cached-sort bugs without timing the mutations.
+    # The existing graph must use fresh activations, expert IDs and route weights.
+    x.neg_()
+    ids.copy_(ids.flip(0))
+    weights.copy_(weights.flip(0))
+    graph.replay()
+    updated = fn(*args)
+    if torch.equal(output, updated) or not torch.equal(updated, replayed):
+        raise ValueError("replay failed after changing activations and routes")
+    rebound = check_reference(replayed, reference(x, ids, weights, *matrices))
     return dict(
         seed=seed,
         checked_replays=replays,
@@ -186,6 +198,7 @@ def probe(fn, seed, device, *, balanced=False):
         timer=hip_timer.NAME,
         graph_median_ms=statistics.median(samples),
         samples_ms=samples,
+        rebound=rebound,
         **metrics,
     )
 
