@@ -17,6 +17,13 @@ ROOT = Path(__file__).resolve().parent
 SCATTER = "kimi_mxfp4_scatter_reduce_q_16384"
 FULL_MOE = "run_kimi_fp4_mxfp4_moe_16384_all_flydsl"
 MOE_MODULE = "kimi_fp4_moe_16384_opt_simplify.py"
+GEMM_MODULE = "kernels/fp4_gemm_4wave.py"
+GEMM_FILES = {
+    "LICENSE": "4b2afd32fc489b828501b55833768c0f649ab3626498c1f58f07466f14d425b4",
+    "kernels/__init__.py": "3a9627c4d08bb841e745d7186f9151ddce0cd4539b5c663efdb7eabc85b68e7b",
+    GEMM_MODULE: "b031da1d958e5c279a7dfea1a8f3263eaddc1700c0bfd218ebc26f4a6ab57f64",
+    "kernels/fp8_gemm_utils.py": "5e46ffc4b11563f8b6a14ed580c7645e44e17acb1ef02421ff8bceacde1a052a",
+}
 BM16_MODULE = "kimi_fp4_moe_small_bm16.py"
 BM16_HELPERS = "kimi_fp4_moe_16384_opt.py"
 BM16_REVIEWED_SHA256 = (
@@ -222,6 +229,46 @@ def _bm16(blobs: dict[str, bytes], mode: str) -> None:
     blobs["bm16_layout.py"] = (template / "layout.py").read_bytes()
 
 
+def _protect_first_b1(data: bytes) -> bytes:
+    """The prologue consumes both halves of B before the first loop step."""
+    wait = b"wait_barrier((3 * N_TILES_A) + (3 * N_TILES_B))"
+    # A0, B0, B1, A1, next A0, next B0, next B1, next A1. Only
+    # the last five groups may still be outstanding at the B1 read.
+    if data.count(wait) != 1:
+        raise ValueError("unexpected four-wave prologue")
+    return data.replace(
+        wait,
+        b"# KDA: drain B1 as well as B0 before seeding both fragments.\n"
+        b"        wait_barrier((3 * N_TILES_A) + (2 * N_TILES_B))",
+    )
+
+
+def export_gemm(checkout: Path, solution: Path, mode: str = "static") -> None:
+    """Export the dense kernel with the B1 wait fixed on both sides."""
+    if mode not in ("static", "runtime"):
+        raise ValueError("expected static or runtime M/N")
+    blobs = {}
+    for name, digest in GEMM_FILES.items():
+        data = subprocess.check_output(
+            ["git", "-C", str(checkout), "cat-file", "blob", f"{REVISION}:{name}"]
+        )
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"unexpected zty_dev_moe blob for {name}")
+        blobs[name] = data
+    blobs[GEMM_MODULE] = _protect_first_b1(blobs[GEMM_MODULE])
+    entry = (ROOT / "zty_fp4_gemm/kernel.py").read_bytes()
+    if mode == "runtime":
+        if entry.count(b"STATIC_MN = True") != 1:
+            raise ValueError("expected one four-wave specialization setting")
+        entry = entry.replace(b"STATIC_MN = True", b"STATIC_MN = False")
+    blobs["kernel.py"] = entry
+    solution.mkdir(parents=True)
+    for name, data in blobs.items():
+        path = solution / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
 def export(
     checkout: Path,
     solution: Path,
@@ -279,6 +326,18 @@ def export(
     )
 
 
+def export_task(checkout: Path, task: Path) -> None:
+    if task.name != "zty_fp4_gemm":
+        export_moe_task(checkout, task)
+        return
+    template = ROOT / task.name
+    task.mkdir(parents=True)
+    export_gemm(checkout, task / "baseline")
+    for name in ("TASK.md", "eval.py", "atom_cases.py"):
+        shutil.copyfile(template / name, task / name)
+    shutil.copyfile(template / "task.toml.in", task / "task.toml")
+
+
 def export_moe_task(checkout: Path, task: Path) -> None:
     """Build the trusted task directly from Git, independently of the submission."""
     if task.name not in ("kimi_moe", "kimi_bm16"):
@@ -295,11 +354,20 @@ def export_moe_task(checkout: Path, task: Path) -> None:
     shutil.copyfile(template / "task.toml.in", task / "task.toml")
 
 
-def export_atom_reference(checkout: Path, reference: Path, *, bm16=False) -> None:
+def export_atom_reference(
+    checkout: Path, reference: Path, *, bm16=False, gemm=False
+) -> None:
     """Keep the pinned baseline's imports separate from the submitted modules."""
     from kda.export import _rewrite_imports
 
-    export(checkout, reference, full_moe=True, bm16="ordered" if bm16 else None)
+    if gemm:
+        if bm16:
+            raise ValueError("choose one reference")
+        export_gemm(checkout, reference)
+        task = ROOT / "zty_fp4_gemm"
+    else:
+        export(checkout, reference, full_moe=True, bm16="ordered" if bm16 else None)
+        task = ROOT / ("kimi_bm16" if bm16 else "kimi_moe")
     local = {
         path.stem
         for path in reference.iterdir()
@@ -312,8 +380,8 @@ def export_atom_reference(checkout: Path, reference: Path, *, bm16=False) -> Non
         )
         if rewritten != source:
             path.write_text(rewritten)
-    shutil.copyfile(ROOT / "bench_zty_moe.py", reference / "oracle.py")
-    task = ROOT / ("kimi_bm16" if bm16 else "kimi_moe")
+    if not gemm:
+        shutil.copyfile(ROOT / "bench_zty_moe.py", reference / "oracle.py")
     shutil.copyfile(task / "atom_cases.py", reference / "atom_cases.py")
     with (reference / "kernel.py").open("a") as f:
         f.write("from .atom_cases import make_cases\n")
@@ -326,13 +394,14 @@ def main(argv=None):
     companion = parser.add_mutually_exclusive_group()
     companion.add_argument(
         "--moe-task",
+        "--task",
         type=Path,
-        help="export full MoE and stage its task in a new directory",
+        help="stage a KDA task with an independent baseline in a new directory",
     )
     companion.add_argument(
         "--atom-reference",
         type=Path,
-        help="export full MoE and an independent directory for ATOM --cases",
+        help="export an independent reference directory for ATOM --cases",
     )
     optimization = parser.add_mutually_exclusive_group()
     optimization.add_argument(
@@ -355,10 +424,17 @@ def main(argv=None):
         choices=("ordered", "reviewed", "atomic"),
         help="small MoE at 4..128 tokens, ordered baseline, reviewed candidate or atomic diagnostic",
     )
+    optimization.add_argument(
+        "--fp4-gemm",
+        choices=("static", "runtime"),
+        help="four-wave dense GEMM with static or runtime M/N",
+    )
     args = parser.parse_args(argv)
     task_name = "kimi_bm16" if args.bm16 else "kimi_moe"
+    if args.fp4_gemm:
+        task_name = "zty_fp4_gemm"
     if args.moe_task is not None and args.moe_task.name != task_name:
-        parser.error(f"--moe-task requires a new directory named {task_name}")
+        parser.error(f"--task requires a new directory named {task_name}")
     baseline = args.moe_task or args.atom_reference
     if baseline and args.bm16 == "atomic":
         parser.error(
@@ -373,19 +449,27 @@ def main(argv=None):
             parser.error(
                 "the two outputs must be separate, non-overlapping directories"
             )
-    export(
-        args.checkout,
-        args.solution,
-        full_moe=baseline is not None,
-        tuned=args.tuned,
-        xcd=args.xcd,
-        xcd_skip_padding=args.xcd_skip_padding,
-        bm16=args.bm16,
-    )
+    if args.fp4_gemm:
+        export_gemm(args.checkout, args.solution, args.fp4_gemm)
+    else:
+        export(
+            args.checkout,
+            args.solution,
+            full_moe=baseline is not None,
+            tuned=args.tuned,
+            xcd=args.xcd,
+            xcd_skip_padding=args.xcd_skip_padding,
+            bm16=args.bm16,
+        )
     if args.moe_task is not None:
-        export_moe_task(args.checkout, args.moe_task)
+        export_task(args.checkout, args.moe_task)
     if args.atom_reference is not None:
-        export_atom_reference(args.checkout, args.atom_reference, bm16=bool(args.bm16))
+        export_atom_reference(
+            args.checkout,
+            args.atom_reference,
+            bm16=bool(args.bm16),
+            gemm=bool(args.fp4_gemm),
+        )
     print(f"{REVISION} -> {args.solution}")
 
 

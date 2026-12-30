@@ -40,6 +40,7 @@ def main() -> int:
             "kimi_mxfp4",
             "kimi_moe",
             "kimi_bm16",
+            "zty_fp4_gemm",
             "kimi_k31_reduce",
             "kimi_k31_moe",
         ),
@@ -48,7 +49,7 @@ def main() -> int:
     parser.add_argument(
         "--zty-checkout",
         type=Path,
-        help="Git repository for the pinned full MoE baseline",
+        help="Git repository for the pinned zty_dev_moe baseline",
     )
     parser.add_argument("--language", choices=("triton", "flydsl"))
     parser.add_argument(
@@ -59,7 +60,7 @@ def main() -> int:
     parser.add_argument("--solution", type=Path)
     parser.add_argument("--mode", choices=("cuda_graph", "eager"), default="cuda_graph")
     args = parser.parse_args()
-    zty_tasks = {"kimi_moe", "kimi_bm16"}
+    zty_tasks = {"kimi_moe", "kimi_bm16", "zty_fp4_gemm"}
     if args.task in zty_tasks | {"kimi_mxfp4", "kimi_k31_moe"}:
         if not args.solution or args.language == "triton":
             parser.error(f"{args.task} needs a FlyDSL --solution (see docs/flydsl.md)")
@@ -71,7 +72,7 @@ def main() -> int:
         args.solution = args.solution or ROOT / "kimi_k31_solution"
     if (args.task in zty_tasks) != bool(args.zty_checkout):
         parser.error(
-            "specify --zty-checkout only and always for --task kimi_moe or kimi_bm16"
+            "specify --zty-checkout exactly for kimi_moe, kimi_bm16 or zty_fp4_gemm"
         )
     os.environ.setdefault("KDA_GPU_BACKEND", "rocm")
     if not rocm.enabled() or not rocm.visible_devices():
@@ -82,7 +83,7 @@ def main() -> int:
     # take this setting from the candidate, its files or its environment.
     task_dir = out / "task" / args.task
     if args.task in zty_tasks:
-        prepare = runpy.run_path(str(ROOT / "export_zty.py"))["export_moe_task"]
+        prepare = runpy.run_path(str(ROOT / "export_zty.py"))["export_task"]
         prepare(args.zty_checkout, task_dir)
     else:
         shutil.copytree(ROOT / args.task, task_dir)

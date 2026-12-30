@@ -77,6 +77,18 @@ between replays. Check concentrated routing, changing inputs and output
 ownership on every supported size. Start with a small, testable edit to
 one hot path before combining changes. Keep each submission self-contained.
 
+For the dense `fp4_gemm_4wave` kernel, keep A row-major and use the
+non-gated shuffles for B and both scale tensors. The static M/N path
+requires full 256 × 256 tiles. Keep M, N and K in the host cache key.
+Use runtime M/N for one column tile because a constant zero column
+offset cannot be passed to the pinned DMA helper. The prologue fetches
+A0, B0, B1, A1, then the next four half tiles. The initial B1 fragment
+is consumed alongside B0. Only five groups of four requests may remain
+at that barrier, so preserve the exported `vmcnt(20)` or prove a new
+bound from the actual load order. Exercise fresh and restored buffers
+on graph replay, including a grid of 33 × 33 tiles. Validate the entire
+matrix against an independently unpacked FP32 matmul.
+
 For Kimi-K3.1-Pro, identify the actual serving path from the trace.
 For example, the unmasked BF16 epilogue after the latent expert down
 projection reduces 16 preweighted rows of width 3584 in route order
