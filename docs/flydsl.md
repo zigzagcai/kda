@@ -178,6 +178,13 @@ changing the input, including cancellation and signed zero. The optional
 dropped routes or extra weights. This is an internal AITER API tested
 at `6f76d6716f5d2cd5a73bcf2debcf2218f3995557` with FlyDSL 0.6.0.
 
+The kernel accepts `run(x)` or `run(x, out=y)`. The latter requires a
+separate contiguous, 16-byte aligned BF16 buffer of shape `[tokens, 3584]`
+on the same device. The probe changes both pointers and the HIP stream
+after compilation, verifies the caller's buffer and checks that an input
+alias and a truncated output are rejected. It also records eager latency
+in groups of twelve calls so repeated host dispatch costs remain visible.
+
 Use the same assigned MI355X and `render` variable as above. To test the
 pinned 0.2.2 worker, replace `/opt/venv/bin/python` with
 `/opt/kda/.venv/bin/python`, set the image to `kda:rocm-flydsl`, omit
@@ -286,6 +293,37 @@ The probe uses five rounds of 12 timed replays per implementation, each
 with three warmups. Order rotates between rounds. Times and ratios are
 medians across cards after calculating each card's median time and ratio.
 These isolated measurements exclude both GEMMs and communication.
+
+### Cached FlyDSL dispatch
+
+In a third run at [c25462d](https://github.com/zigzagcai/kda/commit/c25462d084b3ecafee7f34b2c3bec973239fd539)
+the reduction reused the compiled specialization on each thread. Both
+FlyDSL versions execute once when `flyc.compile` receives live buffers.
+Reusing the returned callable avoids resolving the specialization again.
+Only the generated code is reused. Every call receives the current
+arguments and stream. Warm up each shape before capturing it.
+
+All 544 comparisons passed across eight MI355X GPUs, including the
+64 added checks with preallocated outputs. Seeds 740320–740323 used
+0.2.2 and 740324–740327 used 0.6.0. The independent KDA judge measured
+1.201× (graph) and 1.217× (eager) against Triton on the pinned worker.
+It rejected rounding the accumulator to BF16 after each addition.
+
+| Tokens | FlyDSL | Graph, µs | Eager, µs | Over Triton, graph / eager | Over AITER, graph / eager |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 8192 | 0.2.2 | 181.771 | 161.221 | 1.240× / 1.101× | — |
+| 16384 | 0.2.2 | 361.103 | 307.976 | 1.089× / 1.083× | — |
+| 8192 | 0.6.0 | 176.401 | 157.066 | 1.231× / 1.070× | 1.243× / 1.089× |
+| 16384 | 0.6.0 | 358.183 | 307.896 | 1.079× / 1.081× | 1.088× / 1.105× |
+
+Graph measurements use the HIP timer described above. Eager measurements
+record a single event interval around twelve calls after one warmup. Compare
+implementations within a column since the timing procedures differ.
+
+### Reproducibility
+
+The reduction source SHA-256 for the third run was
+`1bdca435c2e993f6430c67be7ec4e508c18275b28edc493167ea3aee6e0be3c6`.
 
 The exported full implementation SHA-256 was
 `d51ab3a5a771a54c4bd72ec7965b142e7c0bcfc007587341df3378eb76dc7c75`.
