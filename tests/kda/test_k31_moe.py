@@ -3,6 +3,7 @@
 
 """CPU checks for the synthetic Kimi-K3.1-Pro expert shard contract."""
 
+import importlib
 import runpy
 import sys
 from pathlib import Path
@@ -73,5 +74,47 @@ def test_shard_rejects_wrong_flydsl_or_token_count(monkeypatch):
         with pytest.raises(ValueError, match="0.6.0"):
             inputs(tokens, 1, "cpu")
     monkeypatch.setitem(inputs.__globals__, "version", lambda _: "0.6.0")
-    with pytest.raises(ValueError, match="prefill"):
-        inputs(128, 1, "cpu")
+    for tokens in (128, 2048, 16385):
+        with pytest.raises(ValueError, match="prefill"):
+            inputs(tokens, 1, "cpu")
+
+
+@pytest.mark.parametrize("runtime", [False, True])
+def test_approved_length_sets(tmp_path, monkeypatch, runtime):
+    from kda.harness import pipeline
+
+    monkeypatch.setattr(pipeline, "run_task", lambda **kw: kw)
+    evaluate = runpy.run_path(str(SOURCE.with_name("eval.py")))["main"]
+    monkeypatch.setitem(evaluate.__globals__, "ROOT", tmp_path)
+    (tmp_path / "baseline.py").write_bytes(SOURCE.read_bytes())
+    if runtime:
+        (tmp_path / "runtime_lengths").touch()
+    result = evaluate([])
+    lengths = [w["axes"]["tokens"] for w in result["workloads"]]
+    expected = {8192, 16384}
+    if runtime:
+        expected.update((2049, 4095, 4096, 4097, 8191, 8193, 12288, 16291, 16383))
+    assert len(lengths) == len(expected) and set(lengths) == expected
+    assert result["atol"] == result["rtol"] == 0
+    for item in result["workloads"]:
+        assert item["id"] == f"t{item['axes']['tokens']}"
+        assert item["rebind_refresh"] == (1, 2, 4, 5, 6)
+
+
+def test_atom_runtime_cases_and_fixed_defaults(tmp_path, monkeypatch):
+    pkg = tmp_path / "shard_reference"
+    pkg.mkdir()
+    (pkg / "kernel.py").write_bytes(SOURCE.with_name("atom_dynamic.py").read_bytes())
+    (pkg / "baseline.py").write_bytes(SOURCE.read_bytes())
+    monkeypatch.syspath_prepend(str(tmp_path))
+    cases = importlib.import_module("shard_reference.kernel")
+    assert cases.run is cases.baseline.run
+    module = SimpleNamespace(run=lambda tokens: tokens)
+    monkeypatch.setattr(cases.baseline, "inputs", lambda n, *_: (n,))
+    for make, expected in (
+        (cases.make_cases, (16291, 2049)),
+        (cases.baseline.make_cases, (16384, 8192)),
+    ):
+        calls = make(module, {})
+        assert (calls["focus"](), calls["guard"]()) == expected
+        assert set(expected) <= set(cases.baseline.RUNTIME_LENGTHS)

@@ -8,6 +8,10 @@ from importlib.metadata import version
 import torch
 
 EXPERTS, HIDDEN, INTER, ROUTES = 896, 3584, 384, 16
+FIXED_LENGTHS = (8192, 16384)
+# Exercise all three capacities in both directions, including the two
+# original cases. Keep these shapes in task-owned code, outside the solution.
+RUNTIME_LENGTHS = (2049, 16383, 12288, 4095, 4096, 4097, 8191, 8192, 8193, 16291, 16384)
 
 
 def _weights(rows, cols, gate, options):
@@ -39,7 +43,7 @@ def _routes(tokens, options, *, skewed):
 
 
 def inputs(tokens, seed, device):
-    if tokens not in (8192, 16384) or version("flydsl") != "0.6.0":
+    if tokens not in RUNTIME_LENGTHS or version("flydsl") != "0.6.0":
         raise ValueError("expected Kimi TP8 prefill with serving FlyDSL 0.6.0")
     options = {
         "device": device,
@@ -48,7 +52,7 @@ def inputs(tokens, seed, device):
     w1, s1 = _weights(2 * INTER, HIDDEN, True, options)
     w2, s2 = _weights(HIDDEN, INTER, False, options)
     x = torch.randn((tokens, HIDDEN), dtype=torch.bfloat16, **options)
-    weights, ids = _routes(tokens, options, skewed=tokens == 8192)
+    weights, ids = _routes(tokens, options, skewed=tokens <= 8192)
     valid = torch.full((1,), tokens, device=device, dtype=torch.int32)
     return x, w1, w2, weights, ids, s1, s2, valid
 
@@ -78,9 +82,9 @@ def run(x, w1, w2, weights, ids, s1, s2, valid):
     )
 
 
-def make_cases(module, target):
+def make_cases(module, target, *, focus=16384, guard=8192):
     def case(tokens):
         args = inputs(tokens, torch.initial_seed(), torch.device("cuda:0"))
         return lambda: module.run(*args)
 
-    return {"focus": case(16384), "guard": case(8192)}
+    return {"focus": case(focus), "guard": case(guard)}

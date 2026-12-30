@@ -59,8 +59,15 @@ def main() -> int:
         help="worker Python inside --image",
     )
     parser.add_argument("--solution", type=Path)
+    parser.add_argument(
+        "--runtime-lengths",
+        action="store_true",
+        help="score the Kimi-K3.1 expert shard at 11 lengths, including partial tiles",
+    )
     parser.add_argument("--mode", choices=("cuda_graph", "eager"), default="cuda_graph")
     args = parser.parse_args()
+    if args.runtime_lengths and args.task != "kimi_k31_moe":
+        parser.error("--runtime-lengths requires --task kimi_k31_moe")
     zty_tasks = {"kimi_moe", "kimi_bm16", "zty_fp4_gemm", "zty_moe_sort"}
     if args.task in zty_tasks | {"kimi_mxfp4", "kimi_k31_moe"}:
         if not args.solution or args.language == "triton":
@@ -89,6 +96,8 @@ def main() -> int:
     else:
         shutil.copytree(ROOT / args.task, task_dir)
     (task_dir / "mode.txt").write_text(args.mode + "\n")
+    if args.runtime_lengths:
+        (task_dir / "runtime_lengths").touch(exist_ok=False)
     task = Task.load(task_dir, language=args.language or "triton")
     sample = "flydsl_solution" if args.language == "flydsl" else "solution"
     archive = out / "submission.tar.gz"

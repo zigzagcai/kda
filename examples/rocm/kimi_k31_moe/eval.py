@@ -25,6 +25,9 @@ def main(argv=None):
         return baseline["inputs"](entry["axes"]["tokens"], seed, device)
 
     mode = ROOT / "mode.txt"
+    lengths = baseline[
+        "RUNTIME_LENGTHS" if (ROOT / "runtime_lengths").is_file() else "FIXED_LENGTHS"
+    ]
     return run_task(
         name="kimi_k31_moe",
         task_dir=ROOT,
@@ -35,7 +38,7 @@ def main(argv=None):
                 "axes": {"tokens": n},
                 "rebind_refresh": (1, 2, 4, 5, 6),
             }
-            for n in (8192, 16384)
+            for n in lengths
         ],
         make_inputs=make_inputs,
         baseline_fn=baseline["run"],

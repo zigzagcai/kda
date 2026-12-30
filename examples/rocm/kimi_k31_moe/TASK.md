@@ -4,6 +4,10 @@ Implement `run(x, w1, w2, weights, ids, s1, s2, valid)` in `solution/kernel.py`.
 Return a fresh contiguous BF16 tensor of shape `[T, 3584]` on the current
 GPU. Read all inputs on the current HIP stream and preserve their contents.
 Support T of 8192 and 16384 and graph replay with changing inputs.
+The optional `--runtime-lengths` suite also tests 2049, 4095, 4096, 4097,
+8191, 8193, 12288, 16291 and 16383. Use `--moe-sort dynamic` for this
+suite or keep the AITER sorter. The length comes from the input shape.
+Never round up the number of valid tokens to a tile boundary.
 
 * `x` contains `[T, 3584]` BF16 latent activations. The 896 routed experts
   have an intermediate dimension of 384 on this tensor parallel rank.

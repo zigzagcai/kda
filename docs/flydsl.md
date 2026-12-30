@@ -408,6 +408,45 @@ replays across both lengths. The [ATOM instructions](https://github.com/carlushu
 include the exact edits, seeds and checkpoint procedure. These timings
 cover the routed experts on one rank.
 
+### Score partial tiles in the expert shard
+
+The optional `--runtime-lengths` suite in `judge.py` exercises 11 full
+batches of 2049 to 16384 tokens. It includes the boundaries of the three
+sort capacities used by the serving experiment, with just one valid token
+in the last tile at 2049, 4097 and 8193. It keeps the original 8192 and
+16384 cases, zero tolerances and graph input refresh checks. The judge
+selects the suite before snapshotting the trusted task. The default still
+scores the two fixed lengths.
+
+Use the ATOM checkout with the [runtime-length exporter](https://github.com/carlushuang/ATOM-dev/blob/zhcai_atom_lowering_dev1230/atom/lowering/kda/examples/kimi_moe/bench_shard.py)
+and the environment above. Keep the two exports in separate directories.
+
+```bash
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/k31-runtime-sort" --moe-sort dynamic
+python3 atom/lowering/kda/examples/kimi_moe/bench_shard.py export \
+  --kda "$KDA" --zty-sort "$WORK/k31-runtime-sort" --dynamic --wide \
+  --out "$WORK/k31-runtime"
+for mode in cuda_graph eager; do
+  "$PY" "$DEMO/judge.py" "$WORK/k31-runtime-$mode" --task kimi_k31_moe \
+    --runtime-lengths --solution "$WORK/k31-runtime" --mode "$mode" \
+    --image "$SERVING_IMAGE" --python /opt/venv/bin/python
+done
+```
+
+To give the ATOM kernel agent two non-aligned design cases, assemble
+the AITER reference from the same task. The 16291-token focus input
+uses uniform routing and the 2049-token guard uses skewed routing. Pass
+the directory to `--cases`, and use the ATOM request
+`atom/lowering/kda/examples/kimi_moe/shard/dynamic.json`. Use
+`--solution` for a single evaluation or `--initial-solution` to let the
+agent modify the submitted files.
+
+```bash
+mkdir "$WORK/k31-runtime-cases"
+cp "$DEMO/kimi_k31_moe/atom_dynamic.py" "$WORK/k31-runtime-cases/kernel.py"
+cp "$DEMO/kimi_k31_moe/baseline.py" "$KDA/LICENSE" "$WORK/k31-runtime-cases/"
+```
+
 ## Check the Kimi-K3.1-Pro reduction against AITER
 
 The [reduction probe](../examples/rocm/bench_k31_reduce.py) checks the
