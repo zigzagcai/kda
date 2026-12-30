@@ -20,14 +20,14 @@ with M and N in [256, 16384] and K in [2048, 16384]. The test set below
 covers a subset of that range. The `static` export passes `MN=(M,N)` to
 `compile_fp4_gemm_4w`. For N=256 the pinned static swizzle folds a column
 offset to Python zero, which the DMA helper cannot convert to an IR value.
-Both exports therefore use runtime M/N for that width. The `runtime`
+All exports therefore use runtime M/N for that width. The `runtime`
 export always passes `MN=None`. FlyDSL 0.2.2 executes the first call in
 `flyc.compile`. Later calls reuse the compiled handle for the same device,
 stream and shape with the current pointers.
 
 The [exporter](../examples/rocm/export_zty.py) checks the SHA-256 of
 the kernel, two package dependencies and license from Git. It leaves
-the source checkout untouched. **Both exports correct a wait in the
+the source checkout untouched. **All exports correct a wait in the
 prologue.** Before the initial B1 read, each wave has issued eight
 groups of four loads in order A0, B0, B1, A1, then the next four half
 tiles. Only five groups can remain pending at that read. The former
@@ -122,3 +122,58 @@ twice. Each device uses the median of 12 batch medians of 21 calls.
 
 The clearest benefit of static M/N was at K=4096. At 8192³ the
 graph ratios are within the observed control variation.
+
+## Reviewed persistent schedule
+
+The [eight frozen edits](../examples/rocm/zty_fp4_gemm_edits.json)
+reproduce submission 006 from an ATOM kernel agent run. Exporting
+`reviewed` applies them to the synchronized module and verifies the
+resulting SHA-256. The host entry point stays the same as `static`.
+The KDA task and ATOM reference always use the static baseline.
+
+For static M and N with a multiple of 1,024 output tiles, each block
+computes four successive tiles, spaced one grid apart. It prefetches
+the first two K steps of the next tile during the current tile's tail.
+The 4096 × 8192 × 4096 case has only 512 tiles and keeps one round.
+The three larger timed shapes take the four-round path.
+
+```bash
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$FOUR/reviewed" --fp4-gemm reviewed
+for mode in cuda_graph eager; do
+  "$PY" "$DEMO/judge.py" "$FOUR/review-$mode" --task zty_fp4_gemm \
+    --mode "$mode" --zty-checkout "$ZTY" --solution "$FOUR/reviewed"
+done
+```
+
+The package digest is
+`5093393450fc8601a5463f40f93fdf20eb0159500ece76e24089718478606efb`.
+All four shapes passed the native judge. On one MI355X the geometric
+mean of the static time divided by the candidate time was 0.9909×
+with graphs and 0.9914× with direct calls. The corresponding same-code
+controls were 0.9977× and 1.0034×.
+
+To repeat the eight-device check above, give each run a fresh `dest`.
+Replace the `/runtime` mount with `-v "$FOUR/reviewed:/reviewed:ro"`
+and the two positional arguments to `bench_zty_gemm.py` with
+`/static /reviewed --reviewed`. The probe loads the candidate's device
+factory under its own module name and requires distinct FlyDSL JIT
+keys even for N=256.
+
+Two new passes used seed bases 942509 and 1359709, with 128 and
+256 replays per implementation. Both exports matched every one of
+256 independent PyTorch results. All 49,152 repeated graph outputs
+passed, along with the changed and restored input checks. The table
+uses the same interleaving and medians as above, now dividing static
+time by reviewed time. Values below one favor the static export.
+
+| M × N × K | Graph ratio | Direct ratio | Graph static repeat / static |
+| --- | ---: | ---: | ---: |
+| 4096 × 8192 × 4096 | 0.9985 / 0.9988 | 0.9994 / 1.0006 | 1.0024 / 0.9990 |
+| 8192 × 8192 × 4096 | 0.9759 / 0.9776 | 0.9753 / 0.9735 | 0.9966 / 1.0001 |
+| 8192 × 8192 × 8192 | 1.0005 / 0.9948 | 0.9998 / 1.0018 | 1.0019 / 0.9994 |
+| 16384 × 16384 × 16384 | 0.9992 / 1.0011 | 1.0006 / 1.0003 | 1.0009 / 0.9995 |
+
+The persistent schedule was slower on all eight GPUs at
+8192 × 8192 × 4096 in both modes and both passes. Keep `static` as
+the baseline. The reviewed version is available for reproducing the
+experiment.

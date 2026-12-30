@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compare the two trusted zty_dev_moe four-wave exports on one allocated MI355X."""
+"""Compare two trusted zty_dev_moe four-wave exports on one allocated MI355X."""
 
 import argparse
 import importlib.util
@@ -19,6 +19,7 @@ from kda.harness import hip_timer, rocm
 
 STATIC = "d7873c7871c2ecc9e84e1d5299fae15366a0330be1929368d0d07a91865ef719"
 RUNTIME = "34c5c55c61dd218f5ae9fe44d05b81b810f5c97eb756d3f6e39df7f04e83ae1c"
+REVIEWED = "5093393450fc8601a5463f40f93fdf20eb0159500ece76e24089718478606efb"
 # Smallest tile, UNROLL=2, a partial 4-tile group and a grid not divisible by 8.
 BOUNDARIES = (
     (256, 256, 2048),
@@ -28,21 +29,33 @@ BOUNDARIES = (
 )
 
 
-def load(static, runtime):
+def _module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def load(static, alternate, *, reviewed=False):
     _verify(static, STATIC)
-    _verify(runtime, RUNTIME)
-    if "kernels" in sys.modules:
+    _verify(alternate, REVIEWED if reviewed else RUNTIME)
+    if any(name == "kernels" or name.startswith("kernels.") for name in sys.modules):
         raise ValueError("start with a fresh Python process")
-    # The two exports have identical device code. Only their host option differs.
+    # All exports share the same fp8_gemm_utils helper. The runtime-M/N
+    # export also shares the static device factory. Give the persistent
+    # factory its own module, or the absolute import would time stock twice.
     sys.path.insert(0, str(static))
     try:
-        modules = {}
-        for name, path in (("static", static), ("runtime", runtime)):
-            spec = importlib.util.spec_from_file_location(name, path / "kernel.py")
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            modules[name] = module
-        return modules
+        ref = _module("zty_static", static / "kernel.py")
+        name = "reviewed" if reviewed else "runtime"
+        other = _module(f"zty_{name}", alternate / "kernel.py")
+        if reviewed:
+            device = _module(
+                "kernels.zty_reviewed", alternate / "kernels/fp4_gemm_4wave.py"
+            )
+            other.compile_fp4_gemm_4w = device.compile_fp4_gemm_4w
+        return {"static": ref, name: other}
     finally:
         sys.path.pop(0)
 
@@ -84,9 +97,9 @@ def case(modules, shape, device, index, seed, replays):
     args, expected = cases.inputs(shape, seed, device, check=True)
     original = [t.clone() for t in args]
     keys = {name: warm(module, args, expected) for name, module in modules.items()}
-    distinct = 1 if shape[1] == 256 else 2
+    distinct = 1 if shape[1] == 256 and "runtime" in modules else 2
     if not all(keys.values()) or len(set(keys.values())) != distinct:
-        raise ValueError("unexpected static and runtime JIT keys")
+        raise ValueError("unexpected four-wave JIT keys")
     graphs, outputs = {}, {}
     for name, module in modules.items():
         same(module.run(*args), expected, f"{name} cached call")
@@ -129,7 +142,12 @@ def case(modules, shape, device, index, seed, replays):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("static", type=Path)
-    p.add_argument("runtime", type=Path)
+    p.add_argument(
+        "alternate", type=Path, help="runtime export, or reviewed with --reviewed"
+    )
+    p.add_argument(
+        "--reviewed", action="store_true", help="verify the reviewed four-tile export"
+    )
     p.add_argument("--index", type=int, choices=range(8), required=True)
     p.add_argument("--seed-base", type=int, default=401701)
     p.add_argument("--replays", type=int, default=8)
@@ -150,7 +168,9 @@ def main():
     ):
         p.error("use the pinned zty_dev_moe worker on gfx950")
     print("MI355X", cards[0].pci_bus, props.gcnArchName, flush=True)
-    modules = load(args.static.resolve(), args.runtime.resolve())
+    modules = load(
+        args.static.resolve(), args.alternate.resolve(), reviewed=args.reviewed
+    )
     device = torch.device("cuda:0")
     results = []
     with torch.cuda.stream(torch.cuda.Stream(device=device)):
@@ -164,7 +184,7 @@ def main():
         json.dump(
             {
                 "static": STATIC,
-                "runtime": RUNTIME,
+                **({"reviewed": REVIEWED} if args.reviewed else {"runtime": RUNTIME}),
                 "replays": args.replays,
                 "cases": results,
                 "flydsl": version("flydsl"),

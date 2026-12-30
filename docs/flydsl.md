@@ -19,6 +19,8 @@ their declared languages and dependencies.
 
 The last four tasks target [zigzagcai/zty_FlyDSL on zty_dev_moe](https://github.com/zigzagcai/zty_FlyDSL/tree/c9e477e59005a72915c7d3b779761ee6c25bb489).
 The dense GEMM includes the branch's 8192³ and 16384³ shapes.
+Start from `--fp4-gemm static`. The [reviewed persistent schedule](zty-fp4-gemm.md#reviewed-persistent-schedule)
+is an optional replay of a kernel agent experiment.
 The three MoE tasks use synthetic inputs with hidden size 7,168, intermediate size 512,
 385 experts including one shared expert and nine routes. The scatter and
 full MoE tasks use 16,384 tokens. BM16 handles 4, 8, 16, 32, 64 and 128

@@ -4,11 +4,13 @@
 """CPU checks for the pinned four-wave export and MXFP4 host contract."""
 
 import hashlib
+import json
 import runpy
 import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -88,6 +90,84 @@ def test_gemm_blob_drift_fails_before_writing(tmp_path, blobs):
     with pytest.raises(ValueError, match="unexpected zty_dev_moe"):
         EXPORT["export_gemm"](tmp_path, tmp_path / "new")
     assert not list(tmp_path.iterdir())
+
+
+def test_persistent_gemm_only_patches_reviewed_solution(tmp_path, blobs, monkeypatch):
+    module = EXPORT["GEMM_MODULE"]
+    edits = json.loads((ROOT / "zty_fp4_gemm_edits.json").read_bytes())
+    assert len(edits) == 8 and {edit["path"] for edit in edits} == {module}
+
+    # Use the real edit anchors, including the corrected B1 wait. Only
+    # the original wait exists in the immutable Git input.
+    def fixture(field):
+        return (
+            b"fixture = r'''\n"
+            + b"\n".join(edit[field].encode() for edit in edits)
+            + b"\n'''\n"
+        )
+
+    wait = b"wait_barrier((3 * N_TILES_A) + (3 * N_TILES_B))"
+    before, after = fixture("old"), fixture("new")
+    blobs[module] = before.replace(EXPORT["_protect_first_b1"](wait), wait)
+    assert before != blobs[module]
+    monkeypatch.setitem(
+        EXPORT["GEMM_FILES"], module, hashlib.sha256(blobs[module]).hexdigest()
+    )
+    candidate, task = tmp_path / "reviewed", tmp_path / "zty_fp4_gemm"
+    args = ["src", str(candidate), "--fp4-gemm", "reviewed", "--task", str(task)]
+    with pytest.raises(ValueError, match="module digest"):
+        EXPORT["main"](args)
+    assert not candidate.exists() and not task.exists()
+    monkeypatch.setitem(
+        EXPORT["export_gemm"].__globals__,
+        "GEMM_REVIEWED_SHA256",
+        hashlib.sha256(after).hexdigest(),
+    )
+    EXPORT["main"](args)
+    assert (task / "baseline" / module).read_bytes() == before
+    assert (candidate / module).read_bytes() == after
+    assert b"wait_barrier((3 * N_TILES_A) + (2 * N_TILES_B))" in after
+    assert (candidate / "kernel.py").read_bytes() == (
+        task / "baseline/kernel.py"
+    ).read_bytes()
+    with pytest.raises(ValueError, match="edit target"):
+        EXPORT["_reviewed"](before + before, module, "zty_fp4_gemm_edits.json", "")
+
+
+@pytest.mark.parametrize("reviewed", [False, True])
+def test_bench_imports_intended_device_factory(tmp_path, monkeypatch, reviewed):
+    pytest.importorskip("torch")
+    monkeypatch.syspath_prepend(str(ROOT))
+    probe = runpy.run_path(str(ROOT / "bench_zty_gemm.py"))
+    name = "reviewed" if reviewed else "runtime"
+    static, alternate = tmp_path / "static", tmp_path / name
+    for path in (static, alternate):
+        (path / "kernels").mkdir(parents=True)
+        (path / "kernels/__init__.py").write_text("")
+        (path / EXPORT["GEMM_MODULE"]).write_text(
+            f"def compile_fp4_gemm_4w(): return {path.name!r}\n"
+        )
+        (path / "kernel.py").write_text(
+            "from kernels.fp4_gemm_4wave import compile_fp4_gemm_4w\n"
+            "def run(): return compile_fp4_gemm_4w()\n"
+        )
+    with pytest.raises(ValueError, match="pinned export"):
+        probe["load"](static, alternate, reviewed=reviewed)
+    checked = []
+    monkeypatch.setitem(
+        probe["load"].__globals__, "_verify", lambda p, h: checked.append((p, h))
+    )
+    # Avoid leaving any modules from the fixture registered in the worker.
+    with patch.dict(sys.modules):
+        for key in list(sys.modules):
+            if key == "kernels" or key.startswith("kernels."):
+                del sys.modules[key]
+        modules = probe["load"](static, alternate, reviewed=reviewed)
+        assert checked == [(static, probe["STATIC"]), (alternate, probe[name.upper()])]
+        assert modules["static"].run() == "static"
+        assert modules[name].run() == ("reviewed" if reviewed else "static")
+        with pytest.raises(ValueError, match="fresh Python process"):
+            probe["load"](static, alternate, reviewed=reviewed)
 
 
 @pytest.mark.parametrize(

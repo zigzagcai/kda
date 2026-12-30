@@ -18,6 +18,9 @@ SCATTER = "kimi_mxfp4_scatter_reduce_q_16384"
 FULL_MOE = "run_kimi_fp4_mxfp4_moe_16384_all_flydsl"
 MOE_MODULE = "kimi_fp4_moe_16384_opt_simplify.py"
 GEMM_MODULE = "kernels/fp4_gemm_4wave.py"
+GEMM_REVIEWED_SHA256 = (
+    "90ad1d22d3cf8e1be260856885f6bd429c176a2daeaf9010762c184f5ad7e66b"
+)
 GEMM_FILES = {
     "LICENSE": "4b2afd32fc489b828501b55833768c0f649ab3626498c1f58f07466f14d425b4",
     "kernels/__init__.py": "3a9627c4d08bb841e745d7186f9151ddce0cd4539b5c663efdb7eabc85b68e7b",
@@ -245,8 +248,8 @@ def _protect_first_b1(data: bytes) -> bytes:
 
 def export_gemm(checkout: Path, solution: Path, mode: str = "static") -> None:
     """Export the dense kernel with the B1 wait fixed on both sides."""
-    if mode not in ("static", "runtime"):
-        raise ValueError("expected static or runtime M/N")
+    if mode not in ("static", "runtime", "reviewed"):
+        raise ValueError("expected static, runtime or reviewed GEMM")
     blobs = {}
     for name, digest in GEMM_FILES.items():
         data = subprocess.check_output(
@@ -256,6 +259,13 @@ def export_gemm(checkout: Path, solution: Path, mode: str = "static") -> None:
             raise ValueError(f"unexpected zty_dev_moe blob for {name}")
         blobs[name] = data
     blobs[GEMM_MODULE] = _protect_first_b1(blobs[GEMM_MODULE])
+    if mode == "reviewed":
+        blobs[GEMM_MODULE] = _reviewed(
+            blobs[GEMM_MODULE],
+            GEMM_MODULE,
+            "zty_fp4_gemm_edits.json",
+            GEMM_REVIEWED_SHA256,
+        )
     entry = (ROOT / "zty_fp4_gemm/kernel.py").read_bytes()
     if mode == "runtime":
         if entry.count(b"STATIC_MN = True") != 1:
@@ -426,8 +436,8 @@ def main(argv=None):
     )
     optimization.add_argument(
         "--fp4-gemm",
-        choices=("static", "runtime"),
-        help="four-wave dense GEMM with static or runtime M/N",
+        choices=("static", "runtime", "reviewed"),
+        help="four-wave dense GEMM with static M/N, runtime M/N or the reviewed persistent schedule",
     )
     args = parser.parse_args(argv)
     task_name = "kimi_bm16" if args.bm16 else "kimi_moe"
