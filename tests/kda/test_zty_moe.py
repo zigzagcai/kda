@@ -14,6 +14,36 @@ probe = runpy.run_path(
 )
 
 
+@pytest.fixture
+def xcd(monkeypatch):
+    demo = Path(__file__).resolve().parents[2] / "examples/rocm"
+    monkeypatch.syspath_prepend(str(demo))
+    return runpy.run_path(str(demo / "bench_zty_xcd.py"))
+
+
+@pytest.mark.parametrize("blocks", [1152, 1533])
+def test_xcd_route_extremes_preserve_unique_valid_ids(xcd, blocks):
+    ids = xcd["extreme_routes"](blocks, "cpu")
+    assert ids.shape == (16384, 8) and ids.dtype == torch.int32
+    assert ids.min() >= 0 and ids.max() < 384
+    assert torch.all(torch.diff(ids.sort(dim=1).values, dim=1) > 0)
+    counts = torch.bincount(ids.flatten(), minlength=384)
+    assert ((counts + 127) // 128).sum().item() + 128 == blocks
+
+
+def test_xcd_check_rejects_stale_code_or_reused_jit_keys(xcd, tmp_path):
+    from types import SimpleNamespace
+
+    (tmp_path / "kernel.py").write_text("raise AssertionError('should never import')")
+    with pytest.raises(ValueError, match="pinned export"):
+        xcd["_implementations"](tmp_path, tmp_path)
+    module = SimpleNamespace(
+        compile_kimi_mxfp4_gemm1_16384=lambda: SimpleNamespace(manager_key="a")
+    )
+    with pytest.raises(ValueError, match="distinct FlyDSL"):
+        xcd["_keys"]((module, module))
+
+
 def test_mxfp4_nibble_order_scales_and_ties():
     packed = torch.tensor([0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE] * 4)
     decoded = probe["decode"](packed.byte(), torch.tensor([127, 128]))
