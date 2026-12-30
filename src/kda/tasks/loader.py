@@ -49,7 +49,9 @@ _TOP_LEVEL_KEYS = frozenset(
         "scoring",
     }
 )
-_RUNTIME_RESERVED_KEYS = frozenset({"default", "agent_image", "cpu", "memory_mb"})
+_RUNTIME_RESERVED_KEYS = frozenset(
+    {"default", "agent_image", "agent_images", "cpu", "memory_mb"}
+)
 _EVAL_KEYS = frozenset({"runner", "entry", "prewarm", "prewarm_timeout_s", "timeout_s"})
 _WORKSPACE_KEYS = frozenset({"baseline", "judge_only", "correct_reference"})
 _SCORING_KEYS = frozenset({"mode", "time_budget_s"})
@@ -286,6 +288,18 @@ def load_task_toml(task_dir: Path) -> TaskSpec:
         if "agent_image" in raw_runtime
         else None
     )
+    raw_agents = raw_runtime.get("agent_images", {})
+    if not isinstance(raw_agents, Mapping):
+        raise TypeError(f"{toml_path}: [runtime.agent_images] must be a table")
+    agent_images: dict[str, str] = {}
+    for key, value in raw_agents.items():
+        if key not in languages_tuple:
+            raise ValueError(
+                f"{toml_path}: unknown [runtime.agent_images] language {key!r}"
+            )
+        agent_images[key] = _require_non_empty_str(
+            value, f"{toml_path}:runtime.agent_images.{key}"
+        )
     cpu = _require_positive_int(raw_runtime.get("cpu", 4), f"{toml_path}:runtime.cpu")
     memory_mb = _require_positive_int(
         raw_runtime.get("memory_mb", 16384), f"{toml_path}:runtime.memory_mb"
@@ -294,6 +308,7 @@ def load_task_toml(task_dir: Path) -> TaskSpec:
         default_image=default_image,
         language_images=MappingProxyType(language_images),
         agent_image=agent_image,
+        agent_images=MappingProxyType(agent_images),
         cpu=cpu,
         memory_mb=memory_mb,
     )

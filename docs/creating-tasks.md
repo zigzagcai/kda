@@ -104,6 +104,7 @@ For SGLang kernels, set `default = "kda:sglang"`. See the
 | `pack`, `definition` | Parent folder, task name | Group tasks and name the operator |
 | `gpu_count` | `1` | GPUs per evaluation on one node. Use `gpu-run --gpus N` for a development job. |
 | `[runtime].agent_image` | `"self"` | Use the same image as GPU jobs or specify a separate agent image |
+| `[runtime.agent_images].<language>` | `agent_image` | Override the agent image for one declared language. `"self"` uses that language's GPU image. |
 | `[eval].timeout_s` | `1800` | Evaluation time limit in seconds |
 | `[eval].prewarm` | `false` | Build caches before evaluation. `prewarm_timeout_s` defaults to 1800. |
 | `[workspace].baseline` | `"baseline.py"` | Python file or directory containing `kernel.py` and its dependencies |

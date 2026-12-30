@@ -54,14 +54,16 @@ class RuntimeSpec:
     agent_image: str | None = None
     cpu: int = 4
     memory_mb: int = 16384
+    agent_images: Mapping[str, str] = MappingProxyType({})
 
     def image_for(self, language: str) -> str:
         return self.language_images.get(language, self.default_image)
 
     def agent_image_for(self, language: str) -> str:
-        if self.agent_image in (None, "self"):
+        image = self.agent_images.get(language, self.agent_image)
+        if image in (None, "self"):
             return self.image_for(language)
-        return self.agent_image
+        return image
 
 
 @dataclass(frozen=True)

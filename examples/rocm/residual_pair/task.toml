@@ -9,6 +9,9 @@ default = "kda:rocm"
 flydsl = "kda:rocm-flydsl"
 agent_image = "kda:rocm-agent"
 
+[runtime.agent_images]
+flydsl = "kda:rocm-flydsl-agent"
+
 [eval]
 runner = "script"
 entry = "eval.py"

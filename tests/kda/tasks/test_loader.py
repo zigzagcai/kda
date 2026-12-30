@@ -148,6 +148,41 @@ def test_size_policy_rejects_invalid_configs(bad: dict) -> None:
 # ------------------------------------------------------------ load_task_toml
 
 
+@pytest.mark.parametrize(
+    ("value", "exception"),
+    [
+        ('"bad"', TypeError),
+        ('{cuda = "extra"}', ValueError),
+        ('{flydsl = " "}', ValueError),
+        ('{flydsl = "self"}', None),
+    ],
+)
+def test_runtime_agent_images(tmp_path, value, exception):
+    task = _write_task(
+        tmp_path,
+        toml_text=f"""
+name = "demo_task"
+languages = ["triton", "flydsl"]
+[runtime]
+agent_image = "my-agent"
+flydsl = "my-compiler"
+agent_images = {value}
+[eval]
+runner = "script"
+entry = "eval.py"
+[size_policy]
+all_large = true
+""",
+    )
+    if exception is not None:
+        with pytest.raises(exception, match="agent_images"):
+            load_task_toml(task)
+        return
+    spec = load_task_toml(task)
+    assert spec.agent_image("triton") == "my-agent"
+    assert spec.agent_image("flydsl") == "my-compiler"
+
+
 def test_load_task_toml_valid_script_and_trace(tmp_path: Path) -> None:
     pack = tmp_path / "mlsys27"
     script_dir = _write_task(

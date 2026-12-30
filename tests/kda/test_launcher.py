@@ -769,10 +769,12 @@ def test_mi355x_stages_rocm_without_nvidia_instructions(
     if language:
         assert env["SKILLS"] == "gfx950-hardware,flydsl"
         assert env["IMAGE"] == "kda:rocm-flydsl"
+        assert env["AGENT_IMAGE"] == "kda:rocm-flydsl-agent"
         assert "@flyc.kernel" in (cell / "TASK.md").read_text()
     else:
         assert env["SKILLS"] == "gfx950-hardware"
         assert env["IMAGE"] == "kda:rocm"
+        assert env["AGENT_IMAGE"] == "kda:rocm-agent"
         assert "Triton" in (cell / "TASK.md").read_text()
     agents = (cell / "repo/AGENTS.md").read_text()
     assert "AMD Instinct MI355X" in agents and "gfx950" in agents
