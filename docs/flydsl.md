@@ -369,6 +369,44 @@ rerun measured 1.076× and 1.045×. These numbers include changes to the
 first projection and the reduction. The [three-way probe](https://github.com/carlushuang/ATOM-dev/blob/zhcai_atom_lowering_dev1230/atom/lowering/kda/KIMI_K31.md)
 isolates the smaller change from sorting alone.
 
+The ATOM kernel agent also tested eight changes to the five-file
+submission. Its fourth design changed the down projection from 256
+to 512 output columns per tile and enabled XCD swizzling. The sort,
+up projection and reduction stayed the same. To export the reviewed
+submission, use [the ATOM exporter at e7e3e1e3](https://github.com/carlushuang/ATOM-dev/blob/e7e3e1e385d634e89c91920006d454d520214821/atom/lowering/kda/examples/kimi_moe/bench_shard.py)
+or a compatible revision in the ATOM checkout above.
+
+```bash
+python3 atom/lowering/kda/examples/kimi_moe/bench_shard.py export \
+  --kda "$KDA" --zty-sort "$WORK/k31-sort" --wide --out "$WORK/k31-wide"
+for mode in cuda_graph eager; do
+  "$PY" "$DEMO/judge.py" "$WORK/k31-wide-$mode" --task kimi_k31_moe \
+    --solution "$WORK/k31-wide" --mode "$mode" \
+    --image "$SERVING_IMAGE" --python /opt/venv/bin/python
+done
+```
+
+Both native timing modes, the ATOM adapter and an independent replay of
+the two edits produced submission digest
+`ba105d9fa94c0730c17fe300103bc9f9f8b08fd97aae933245e0d55047750d40`.
+KDA `be6b21d` measured the following times on one MI355X. Both sizes
+passed the zero-tolerance checks, including graph input changes.
+
+| HIP timing | Tokens | AITER ms | 512-column shard ms | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Graph | 8192 | 1.5835 | 1.4217 | 1.114× |
+| Graph | 16384 | 3.0786 | 2.7675 | 1.112× |
+| Eager | 8192 | 1.5319 | 1.3537 | 1.132× |
+| Eager | 16384 | 3.0147 | 2.7337 | 1.103× |
+
+Two independent eight-card runs also compared the two column widths
+directly on the same card. At 16384 tokens the median graph speedup
+over the 256-column bitmask shard was 1.0590× and 1.0584×. Each
+implementation matched AITER bit for bit on all 384 changed-input
+replays across both lengths. The [ATOM instructions](https://github.com/carlushuang/ATOM-dev/blob/zhcai_atom_lowering_dev1230/atom/lowering/kda/KIMI_K31.md#重放-agent-选出的-512-列下投影)
+include the exact edits, seeds and checkpoint procedure. These timings
+cover the routed experts on one rank.
+
 ## Check the Kimi-K3.1-Pro reduction against AITER
 
 The [reduction probe](../examples/rocm/bench_k31_reduce.py) checks the
