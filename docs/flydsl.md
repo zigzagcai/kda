@@ -447,6 +447,17 @@ cp "$DEMO/kimi_k31_moe/atom_dynamic.py" "$WORK/k31-runtime-cases/kernel.py"
 cp "$DEMO/kimi_k31_moe/baseline.py" "$KDA/LICENSE" "$WORK/k31-runtime-cases/"
 ```
 
+On one MI355X with KDA `d94da19` and ATOM `ee0737fa`, both drivers
+scored the same five-file submission, digest
+`27a0b77d50637383ee1f53369ec60469f71a8f88aa397b729925820561fdacc3`.
+KDA passed all 11 shapes in each mode. The geometric mean over AITER
+was 1.0944× for HIP graph replay (range 1.0795–1.1102×) and 1.1257× for
+eager execution (range 1.0919–1.1406×). The ATOM driver used two seeds
+and alternated the timing order. It measured 1.0948× and 1.1026× on the
+focus and guard inputs. A separate replay measured 1.0980× and 1.0910×.
+The [eight-card sweep](https://github.com/carlushuang/ATOM-dev/blob/zhcai_atom_lowering_dev1230/atom/lowering/kda/KIMI_K31.md#在运行时传入预填充长度)
+also changes activations and routes in each captured graph.
+
 ## Check the Kimi-K3.1-Pro reduction against AITER
 
 The [reduction probe](../examples/rocm/bench_k31_reduce.py) checks the
