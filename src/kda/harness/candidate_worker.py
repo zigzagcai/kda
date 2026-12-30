@@ -371,12 +371,31 @@ _JUDGE_ONLY = (Path("/opt/kda-source/task"),)
 def _editable_roots() -> set[str]:
     """The package directories of the interpreter's setuptools editable installs, such as
     an image's SGLang: the import hook their ``.pth`` installs finds them, not ``sys.path``."""
-    return {
-        str(path)
-        for name, module in list(sys.modules.items())
-        if name.startswith("__editable___") and name.endswith("_finder")
-        for path in getattr(module, "MAPPING", {}).values()
-    }
+    roots: set[str] = set()
+    for name, module in list(sys.modules.items()):
+        if not (name.startswith("__editable___") and name.endswith("_finder")):
+            continue
+        mapping = getattr(module, "MAPPING", {})
+        roots.update(map(str, mapping.values()))
+        if "aiter" not in mapping:
+            continue
+        # Editable AITER parses csrc/include/aiter_enum.h on import. Its
+        # compiled kernels and build dependencies also live outside the
+        # Python package. Grant only these read-only trees of the image's
+        # installation, never its parent or a redirected sibling.
+        package = Path(mapping["aiter"])
+        if (
+            package.name != "aiter"
+            or not package.is_absolute()
+            or package.resolve() != package
+            or not (package / "__init__.py").is_file()
+        ):
+            continue
+        for sibling in ("csrc", "hsa", "3rdparty"):
+            path = package.parent / sibling
+            if not path.is_symlink() and path.is_dir():
+                roots.add(str(path))
+    return roots
 
 
 def _confine(candidate: Path, scratch: Path) -> None:
@@ -396,6 +415,7 @@ def _confine(candidate: Path, scratch: Path) -> None:
         HOME=str(home),
         TMPDIR=str(tmp),
         XDG_CACHE_HOME=str(home / ".cache"),
+        AITER_JIT_DIR=str(home / ".aiter" / "jit"),
         FLYDSL_RUNTIME_CACHE_DIR=str(home / ".flydsl" / "cache"),
         FLYDSL_DUMP_DIR=str(home / ".flydsl" / "debug"),
     )

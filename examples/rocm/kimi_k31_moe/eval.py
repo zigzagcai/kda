@@ -3,6 +3,7 @@
 
 """Score one full TP8 routed-expert shard with the serving FlyDSL ABI."""
 
+import os
 import runpy
 from pathlib import Path
 
@@ -13,6 +14,10 @@ ROOT = Path(__file__).resolve().parent
 
 
 def main(argv=None):
+    # Only compile the measured shapes in each worker. AITER can otherwise
+    # start unrelated GPU warm-up processes from a serving configuration.
+    os.environ["AITER_FLYDSL_AOT_WARM_UP"] = "0"
+    os.environ["AITER_FLYDSL_AOT_WARM_UP_SHAPES"] = "0"
     baseline = runpy.run_path(str(ROOT / "baseline.py"))
 
     def make_inputs(entry, device):

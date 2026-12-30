@@ -87,6 +87,44 @@ def test_confine_reads_what_it_is_given_writes_its_scratch_and_never_a_hidden_pa
     }
 
 
+def test_editable_aiter_only_exposes_its_real_build_trees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from kda.harness.candidate_worker import _editable_roots
+
+    package = tmp_path / "install" / "aiter"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    for sibling in ("csrc", "3rdparty", "hsa", "tests"):
+        (package.parent / sibling).mkdir()
+    mapping = {"aiter": str(package)}
+
+    def granted() -> set[Path]:
+        return {Path(p) for p in _editable_roots() if Path(p).is_relative_to(tmp_path)}
+
+    monkeypatch.setitem(
+        sys.modules, "__editable___test_finder", SimpleNamespace(MAPPING=mapping)
+    )
+    assert granted() == {
+        package,
+        *(package.parent / p for p in ("csrc", "hsa", "3rdparty")),
+    }
+    csrc = package.parent / "csrc"
+    csrc.rmdir()
+    csrc.symlink_to(package.parent / "tests", target_is_directory=True)
+    assert granted() == {package, package.parent / "hsa", package.parent / "3rdparty"}
+    alias = tmp_path / "alias"
+    alias.symlink_to(package.parent, target_is_directory=True)
+    mapping["aiter"] = str(alias / "aiter")
+    assert granted() == {alias / "aiter"}
+    mapping.clear()
+    mapping["unrelated"] = str(package)
+    assert granted() == {package}
+
+
 _CANDIDATE = """
 import os
 from pathlib import Path
@@ -105,6 +143,7 @@ FOUND = {{
     "read conductor results": probe(lambda: open({results!r}).read()),
     "read own sibling": probe(lambda: Path(__file__).with_name("helper.py").read_text()),
     "write own home": probe(lambda: open(os.path.expanduser("~/note"), "w").write("x")),
+    "private AITER cache": os.environ["AITER_JIT_DIR"].startswith(os.path.expanduser("~/")),
 }}
 
 def run(x):
@@ -168,6 +207,7 @@ def test_the_candidate_reads_its_submission_and_writes_only_its_own_home(
             "read conductor results": "denied",
             "read own sibling": "allowed",
             "write own home": "allowed",
+            "private AITER cache": True,
         }
     )
     assert (workspace / ".triton" / "baseline.so").read_text() == "trusted"
