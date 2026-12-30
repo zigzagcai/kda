@@ -19,6 +19,10 @@ MLIR bindings and tensor layouts. Work offline inside the supplied job.
   In `@flyc.jit`, call `device(...).launch(grid=(gx, 1, 1),
   block=(threads, 1, 1), stream=stream)`. Pass the current
   `torch.cuda.current_stream(x.device)` for an `fx.Stream` parameter.
+- Give top-level JIT launchers specific names like `launch_reduce_routes`.
+  A global JIT function named `launch` that calls `device(...).launch(...)`
+  can recurse in the 0.2.2 dependency scanner. It looks up attribute names
+  in the function's global namespace when computing the cache key.
 - Keep specializing factories, the device symbol, host launch signature
   and cache keys stable when editing a profiled device body. Preserve
   compile-time constants and operand order. Never cache input pointers
@@ -45,3 +49,9 @@ GEMM and scatter. An extra FP4 quantization of GEMM2 outputs changes the
 numerics. Report any such change against an independent reference and use
 only the stated task tolerances. A microbenchmark cannot establish model
 quality or throughput.
+
+For Kimi-K3.1-Pro, identify the actual serving path from the trace.
+For example, the unmasked BF16 epilogue after the latent expert down
+projection reduces 16 preweighted rows of width 3584 in route order
+using an FP32 accumulator. It has no inverse scatter or extra multiply.
+Do not substitute the nine-route MXFP4 scatter for this operation.

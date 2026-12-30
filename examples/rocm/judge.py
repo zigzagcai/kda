@@ -35,7 +35,7 @@ def main() -> int:
     parser.add_argument("--image", help="override the task's runtime image")
     parser.add_argument(
         "--task",
-        choices=("residual_pair", "kimi_mxfp4", "kimi_moe"),
+        choices=("residual_pair", "kimi_mxfp4", "kimi_moe", "kimi_k31_reduce"),
         default="residual_pair",
     )
     parser.add_argument(
@@ -56,6 +56,11 @@ def main() -> int:
         if not args.solution or args.language == "triton":
             parser.error(f"{args.task} needs a FlyDSL --solution (see export_zty.py)")
         args.language = "flydsl"
+    if args.task == "kimi_k31_reduce":
+        if args.language == "triton":
+            parser.error("kimi_k31_reduce requires FlyDSL")
+        args.language = "flydsl"
+        args.solution = args.solution or ROOT / "kimi_k31_solution"
     if (args.task == "kimi_moe") != bool(args.zty_checkout):
         parser.error("specify --zty-checkout only and always for --task kimi_moe")
     os.environ.setdefault("KDA_GPU_BACKEND", "rocm")
