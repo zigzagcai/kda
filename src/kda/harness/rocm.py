@@ -198,6 +198,29 @@ def docker_kwargs(gpus: Iterable[int | str], env: Mapping[str, str]) -> dict:
     }
 
 
+def _process_vram(process: Path, gpu_id: int) -> int:
+    try:
+        return int((process / f"vram_{gpu_id}").read_text())
+    except FileNotFoundError:
+        # KFD creates these three entries per *process device*. In a
+        # render-node-scoped container this can be a strict subset of the
+        # host's GPUs. A missing counter alone cannot establish exclusion.
+        devices = {"stats": set(), "sdma": set(), "vram": set()}
+        for entry in process.iterdir():
+            kind, _, suffix = entry.name.partition("_")
+            if kind in devices and suffix.isdecimal():
+                devices[kind].add(int(suffix))
+        scope = devices["stats"]
+        if (
+            not scope
+            or gpu_id in scope
+            or scope != devices["sdma"]
+            or scope != devices["vram"]
+        ):
+            raise
+        return 0
+
+
 def compute_pids(card: Device) -> list[int]:
     """Live KFD contexts with VRAM or a queue on this GPU, in the host namespace.
 
@@ -209,7 +232,7 @@ def compute_pids(card: Device) -> list[int]:
         if not process.name.isdecimal():
             continue
         try:
-            usage = int((process / f"vram_{card.gpu_id}").read_text())
+            usage = _process_vram(process, card.gpu_id)
             if usage or _has_queue(process, card.gpu_id):
                 pids.append(int(process.name))
         except (FileNotFoundError, ProcessLookupError):

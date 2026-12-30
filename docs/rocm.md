@@ -85,8 +85,12 @@ launchers still use NVIDIA-specific remote workers.
   The ROCm Docker executor maps only `/dev/kfd` and those render nodes.
   A visibility variable alone is not a security boundary.
 - The host broker and judge share card locks. KDA checks KFD queues and
-  VRAM users, including other users' jobs. Missing accounting fails the
-  check. `--lock-clock` is unsupported and exits with code 4.
+  VRAM users, including other users' jobs. KFD can publish counters for
+  only the render nodes granted to a process. If a VRAM counter is absent,
+  the nonempty `stats_*`, `sdma_*` and `vram_*` device sets must agree
+  and exclude that GPU. KDA still checks the process's queues. Incomplete
+  or inaccessible accounting fails the check. `--lock-clock` is unsupported
+  and exits with code 4.
 - Set `KDA_GPU_BACKEND=rocm` on CPU-only controllers. The default `auto`
   recognizes a ROCr or HIP allocation on the host and checks
   `torch.version.hip` in PyTorch. `cuda` explicitly selects NVIDIA.

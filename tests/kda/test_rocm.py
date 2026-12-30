@@ -136,6 +136,53 @@ def test_foreign_vram_and_queue_and_missing_accounting(hardware):
         gpu_locks.foreign_pids(1)
 
 
+def test_kfd_process_scoped_to_another_render_node(hardware):
+    proc = rocm.KFD / "proc/6174"
+    (proc / "queues").mkdir(parents=True)
+    (proc / "stats_40").mkdir()
+    (proc / "sdma_40").write_text("0")
+    (proc / "vram_40").write_text("8192")
+    assert gpu_locks.foreign_pids(0) == [6174]
+    assert gpu_locks.foreign_pids(1) == []
+    # Queue evidence is still sufficient even with no target VRAM entry.
+    queue = proc / "queues/1"
+    queue.mkdir()
+    (queue / "gpuid").write_text("41")
+    assert gpu_locks.foreign_pids(1) == [6174]
+
+
+@pytest.mark.parametrize("missing", ["stats_40", "sdma_40", "vram_40", "vram_41"])
+def test_incomplete_kfd_process_scope_cannot_prove_idle(hardware, missing):
+    proc = rocm.KFD / "proc/6175"
+    (proc / "queues").mkdir(parents=True)
+    devices = (40, 41) if missing == "vram_41" else (40,)
+    for device in devices:
+        for kind in ("stats", "sdma", "vram"):
+            name = f"{kind}_{device}"
+            if name != missing:
+                (proc / name).write_text("0")
+    with pytest.raises(FileNotFoundError):
+        gpu_locks.foreign_pids(1)
+
+
+def test_scoped_process_does_not_mask_permission_denied(hardware, monkeypatch):
+    proc = rocm.KFD / "proc/6176"
+    (proc / "queues").mkdir(parents=True)
+    (proc / "stats_40").mkdir()
+    (proc / "sdma_40").write_text("0")
+    (proc / "vram_40").write_text("0")
+    original = Path.read_text
+
+    def denied(path, *args, **kwargs):
+        if path == proc / "vram_41":
+            raise PermissionError
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", denied)
+    with pytest.raises(PermissionError):
+        gpu_locks.foreign_pids(1)
+
+
 def test_broker_owns_visibility_and_clocks(hardware):
     clean, dropped = sanitize_env(
         {k: "0" for k in (*rocm.VISIBILITY, "KDA_GPU_BACKEND")}
