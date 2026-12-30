@@ -343,6 +343,32 @@ the two shared experts, attention, collective communication and serving.
 See the [real checkpoint measurements](https://github.com/carlushuang/ATOM-dev/blob/zhcai_atom_lowering_dev1230/atom/lowering/kda/KIMI_K31.md)
 for those costs.
 
+To compare a shard with [stable bitmask sorting](zty-moe-sort.md),
+export the three-launch sort and pass it to the same ATOM exporter.
+The resulting five Python files use the serving ABI. The export binds
+the upstream license and all module hashes. This path requires distinct
+expert IDs within each token and a full, unmasked token batch.
+
+```bash
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/k31-sort" --moe-sort bitmask
+python3 atom/lowering/kda/examples/kimi_moe/bench_shard.py export \
+  --kda "$KDA" --zty-sort "$WORK/k31-sort" --out "$WORK/k31-bitmask"
+for mode in cuda_graph eager; do
+  "$PY" "$DEMO/judge.py" "$WORK/k31-bitmask-$mode" --task kimi_k31_moe \
+    --solution "$WORK/k31-bitmask" --mode "$mode" \
+    --image "$SERVING_IMAGE" --python /opt/venv/bin/python
+done
+```
+
+The submission digest was
+`c2363ab1a53448b707861f1a7ae3eb2267b5226744cf6f847932941341a51b2a`.
+Using KDA `4b15bd1` on one MI355X, graph replay measured 1.057× at
+8192 tokens and 1.042× at 16384 tokens over AITER. Eager execution
+measured 1.061× and 1.057× respectively. The ATOM adapter's independent
+rerun measured 1.076× and 1.045×. These numbers include changes to the
+first projection and the reduction. The [three-way probe](https://github.com/carlushuang/ATOM-dev/blob/zhcai_atom_lowering_dev1230/atom/lowering/kda/KIMI_K31.md)
+isolates the smaller change from sorting alone.
+
 ## Check the Kimi-K3.1-Pro reduction against AITER
 
 The [reduction probe](../examples/rocm/bench_k31_reduce.py) checks the
