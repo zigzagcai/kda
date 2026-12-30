@@ -222,6 +222,55 @@ def test_the_candidate_reads_its_submission_and_writes_only_its_own_home(
     assert (workspace / ".triton" / "baseline.so").read_text() == "trusted"
 
 
+def test_worker_can_import_editable_aiter_namespace_without_listing_its_parent(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    install, hooks, workspace = (tmp_path / p for p in ("image", "hooks", "workspace"))
+    package, helpers = install / "aiter", install / "csrc" / "cpp_itfs"
+    solution = workspace / "solution"
+    for folder in (package, helpers, hooks, solution):
+        folder.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (helpers / "demo.py").write_text("value = 15\n")
+    (install / "secret").write_text("private")
+    (hooks / "sitecustomize.py").write_text(
+        "import sys, types\n"
+        f"finder = types.SimpleNamespace(MAPPING={{'aiter': {str(package)!r}}})\n"
+        "sys.modules['__editable___demo_finder'] = finder\n"
+    )
+    (solution / "kernel.py").write_text(
+        "import os, sys\n"
+        f"sys.path.insert(0, {str(install)!r})\n"
+        "from csrc.cpp_itfs.demo import value\n"
+        "def run(x):\n"
+        f"    for f in (lambda: os.listdir({str(install)!r}), "
+        f"lambda: open({str(install / 'secret')!r})):\n"
+        "        try: f()\n"
+        "        except PermissionError: continue\n"
+        "        raise RuntimeError('unexpected parent access')\n"
+        "    return x + value\n"
+    )
+    code = (
+        "import sys, torch\n"
+        "from kda.harness.candidate_worker import load_candidate\n"
+        "if __name__ == '__main__':\n"
+        "    fn = load_candidate(sys.argv[1], 'candidate', torch.device('cpu'))\n"
+        "    print(fn(torch.ones(1)).tolist())\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(solution / "kernel.py")],
+        cwd=workspace,
+        env={**os.environ, "PYTHONPATH": f"{hooks}{os.pathsep}{ROOT / 'src'}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-1600:]
+    assert done.stdout.strip() == "[16.0]"
+
+
 def test_the_worker_never_runs_the_conductors_main_module(tmp_path: Path) -> None:
     """Its imports may start threads (flashinfer starts CUDA's), and the worker must be
     one thread when it fences itself."""

@@ -9,6 +9,7 @@ import atexit
 import contextlib
 import ctypes
 import importlib
+import importlib.machinery
 import importlib.metadata
 import importlib.util
 import json
@@ -406,6 +407,24 @@ def _editable_roots() -> set[str]:
     return roots
 
 
+def _aiter_namespace(roots: set[Path]) -> None:
+    """Expose the csrc namespace without listing the AITER installation root."""
+    # FileFinder normally discovers a namespace by listing its parent. The
+    # candidate can only list csrc itself. Do not execute any package code
+    # here or override a regular package or an existing namespace.
+    paths = [
+        path
+        for path in roots
+        if path.name == "csrc"
+        and path.parent / "aiter" in roots
+        and not (path / "__init__.py").exists()
+    ]
+    if len(paths) == 1 and "csrc" not in sys.modules:
+        spec = importlib.machinery.ModuleSpec("csrc", None, is_package=True)
+        spec.submodule_search_locations = [str(paths[0])]
+        sys.modules["csrc"] = importlib.util.module_from_spec(spec)
+
+
 def _confine(candidate: Path, scratch: Path) -> None:
     """Fence this worker before CUDA starts a thread and before any candidate code runs.
 
@@ -469,6 +488,7 @@ def _confine(candidate: Path, scratch: Path) -> None:
         write=(scratch, Path("/dev"), Path("/proc")),
         hidden=hidden,
     )
+    _aiter_namespace(python.intersection(map(Path, editable)))
 
 
 def _worker_main(
