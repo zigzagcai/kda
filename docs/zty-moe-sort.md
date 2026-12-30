@@ -3,7 +3,7 @@
 This [task](../examples/rocm/zty_moe_sort/TASK.md) isolates the sort
 before a pair of expert projections. The [exporter](../examples/rocm/export_zty.py)
 checks the Git blobs of the [pinned upstream kernel](https://github.com/zigzagcai/zty_FlyDSL/blob/c9e477e59005a72915c7d3b779761ee6c25bb489/kernels/moe_sorting_kernel.py)
-and its license. It leaves the checkout unchanged. The four combinations
+and its license. It leaves the checkout unchanged. The four native judge cases
 are 8192 or 16384 tokens with either 16 picks among 896 routed experts
 (Kimi-K3.1-Pro TP8) or 9 among 385 experts (the branch example).
 These measurements use synthetic inputs.
@@ -35,6 +35,9 @@ duplicate picks, a padded token batch or an accumulation buffer.
   lower set bits to find the stable destination. Each call allocates
   independent scratch and fills the entire output capacity. This export
   runs unchanged with both FlyDSL `0.2.2+zty.c9e477e` and `0.6.0`.
+* `dynamic` passes the live token count to both kernels that read the
+  routes. It accepts [partial groups](#runtime-token-counts) as well as
+  the four fixed judge shapes.
 
 ## Run the native judge
 
@@ -46,7 +49,7 @@ and obtain a GPU allocation. Use new directories for each test.
 export SORT="$(mktemp -d "$WORK/sort.XXXXXX")"
 "$PY" "$DEMO/export_zty.py" "$ZTY" "$SORT/serial" \
   --moe-sort serial --task "$SORT/zty_moe_sort"
-for variant in parallel reviewed bitmask; do
+for variant in parallel reviewed bitmask dynamic; do
   "$PY" "$DEMO/export_zty.py" "$ZTY" "$SORT/$variant" --moe-sort "$variant"
   for mode in cuda_graph eager; do
     "$PY" "$DEMO/judge.py" "$SORT/$variant-$mode" --task zty_moe_sort \
@@ -73,6 +76,7 @@ gave the following geometric mean ratios over all four shapes.
 | `parallel` | 1.055× | 1.057× | `cb58e7f7a05f43c830eea8c6083fc99d43e2636941e716c7bf31949fce13a506` |
 | `reviewed` | 1.326× | 1.382× | `c91c5c395eae52408932538b13f9f21c69560cc2e16171e411473eb217082017` |
 | `bitmask` | 1.939× | 2.194× | `cdf40dad5523ef4c6e246a64ef6cabf870003e7d920ade1b0d073fadbff23004` |
+| `dynamic` | 1.944× | 2.178× | `a1479404b8fe0a3eccccf9dfc4ab7c837041563a43b6c3a89c163d053402b7d2` |
 
 ## Replay against a separate oracle
 
@@ -97,6 +101,9 @@ if [[ $base == aiter ]]; then
   image=$ROCM_IMAGE
   worker=/opt/venv/bin/python
   args=(--aiter)
+fi
+if [[ $variant == dynamic ]]; then
+  args+=(--sweep)
 fi
 docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
   --device /dev/kfd --device "$render" --user "$(id -u):$(id -g)" \
@@ -146,3 +153,57 @@ on 1741927. Another 73,728 replay comparisons passed. At 16384 × 16,
 `reviewed` measured 1.305× and 1.300× over serial in graph mode. With
 the second seed base, `parallel` measured 1.081× at 16384 × 16 and
 0.9997× at 16384 × 9. The 385-expert case fits within one scan.
+
+## Runtime token counts
+
+Export with `--moe-sort dynamic`. For `1 <= N <= 16384` the two route
+matrices have shape `[N, K]`, with the same expert IDs, dtypes, alignment,
+device and stream requirements as `bitmask`. Use the real length. Do not
+append dummy tokens to reach the next bucket. Output capacity is
+`(N * K // 32 + E) * 32` IDs and weights, one expert per 32 rows and
+two device counts. Each expert adds at most 31 pad rows, so this covers
+even the last partial group. The padding ID is `(K << 24) | N`. The
+second count is N. Only the first count includes per-expert padding.
+
+The grid rounds N up to 2048, 4096, 8192 or 16384. For a capacity of
+`32 * G` tokens, scratch uses `(2 * G + 1) * E` int32 words per call.
+The per-thread cache holds four launchers per GPU and route count.
+The two route-reading kernels guard every input access with the live
+length. Empty groups contribute zero to the scan. Reuse the launcher
+with new buffers, streams and lengths. Capture a separate graph for each
+shape and keep the captured addresses alive.
+
+Run the preceding Docker command with `variant=dynamic` and
+`--replays 16`. On the pinned worker use `base=serial` and seed 6147871.
+On the serving worker use `base=aiter` with seeds 7440383 and 7944829.
+The sweep covers both route counts at 1, 31, 32, 33, 2047, 2048, 2049,
+4095, 4096, 4097, 8191, 8192, 8193, 12288, 16291, 16383 and 16384 tokens.
+It checks the full allocation against PyTorch and requires exactly eight
+cached launchers. The serial baseline runs only at 8192 and 16384.
+The AITER comparison checks the specified prefix at all lengths.
+
+Three eight-card runs each passed 26,112 candidate graph checks
+(34 shapes × 6 input sets × 16 replays × 8 cards). On the branch
+compiler the graph ratios over serial were 2.029× and 2.207× for
+8192 and 16384 tokens with 16 picks. The serving-image graph ratios
+over AITER below are medians of paired per-card ratios. Each column
+lists both seeds in order.
+
+| Tokens | 16 of 896 | 9 of 385 |
+| ---: | ---: | ---: |
+| 32 | 0.939 / 0.940 | 0.942 / 0.938 |
+| 2047 | 1.711 / 1.693 | 2.213 / 2.234 |
+| 2048 | 0.974 / 0.967 | 0.986 / 0.981 |
+| 2049 | 1.127 / 1.123 | 1.044 / 1.037 |
+| 4096 | 1.047 / 1.032 | 1.022 / 1.019 |
+| 8191 | 1.117 / 1.113 | 1.102 / 1.103 |
+| 8192 | 1.117 / 1.112 | 1.102 / 1.100 |
+| 8193 | 1.115 / 1.110 | 1.135 / 1.135 |
+| 12288 | 1.020 / 1.012 | 1.094 / 1.089 |
+| 16383 | 1.221 / 1.213 | 1.260 / 1.260 |
+| 16384 | 1.077 / 1.071 | 1.105 / 1.101 |
+
+The serving baseline is faster at small sizes and exactly 2048 tokens.
+For 16 picks the first run measured AITER at 28.58 µs for 2047 tokens
+and 16.36 µs for 2048. The corresponding dynamic times were 16.76 and
+16.72 µs. Measure adjacent lengths before choosing a dispatch policy.

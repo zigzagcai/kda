@@ -19,8 +19,9 @@ their declared languages and dependencies.
 | [zty_moe_sort](zty-moe-sort.md) | Group 16 of 896 or 9 of 385 expert picks per token into 32-row tiles | Pinned multiphase sort with a serial scan extension |
 
 The last five tasks target [zigzagcai/zty_FlyDSL on zty_dev_moe](https://github.com/zigzagcai/zty_FlyDSL/tree/c9e477e59005a72915c7d3b779761ee6c25bb489).
-The unmasked sort has a [three-kernel implementation](zty-moe-sort.md)
-that runs unchanged under both the branch compiler and serving FlyDSL 0.6.0.
+The unmasked sort has [fixed and runtime-length implementations](zty-moe-sort.md#runtime-token-counts)
+that run unchanged under both the branch compiler and serving FlyDSL 0.6.0.
+The runtime version handles 1 to 16384 tokens, including partial 32-token groups.
 The dense GEMM includes the branch's 8192³ and 16384³ shapes.
 Start from `--fp4-gemm static`. The [reviewed persistent schedule](zty-fp4-gemm.md#reviewed-persistent-schedule)
 is an optional replay of a kernel agent experiment.
