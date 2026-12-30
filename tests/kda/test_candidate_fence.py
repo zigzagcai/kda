@@ -116,6 +116,15 @@ def test_editable_aiter_only_exposes_its_real_build_trees(
     csrc.rmdir()
     csrc.symlink_to(package.parent / "tests", target_is_directory=True)
     assert granted() == {package, package.parent / "hsa", package.parent / "3rdparty"}
+    limits = package.parent / "aiter_worker_limits.py"
+    limits.touch()
+    assert limits not in granted()
+    mapping["aiter_worker_limits"] = str(limits.with_suffix(""))
+    assert limits in granted()
+    limits.unlink()
+    limits.symlink_to(package / "__init__.py")
+    assert limits not in granted()
+    del mapping["aiter_worker_limits"]
     alias = tmp_path / "alias"
     alias.symlink_to(package.parent, target_is_directory=True)
     mapping["aiter"] = str(alias / "aiter")

@@ -395,6 +395,14 @@ def _editable_roots() -> set[str]:
             path = package.parent / sibling
             if not path.is_symlink() and path.is_dir():
                 roots.add(str(path))
+        # Setuptools records single-file modules without their .py suffix.
+        limits = package.parent / "aiter_worker_limits.py"
+        if (
+            mapping.get("aiter_worker_limits") == str(limits.with_suffix(""))
+            and not limits.is_symlink()
+            and limits.is_file()
+        ):
+            roots.add(str(limits))
     return roots
 
 
