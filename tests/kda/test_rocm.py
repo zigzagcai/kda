@@ -610,7 +610,8 @@ def test_zty_tuned_changes_only_the_submitted_down_projection(tmp_path, monkeypa
             tune(invalid)
 
 
-def test_zty_xcd_replays_only_reviewed_edits(tmp_path, monkeypatch):
+@pytest.mark.parametrize("skip_padding", [False, True])
+def test_zty_xcd_replays_only_reviewed_edits(tmp_path, monkeypatch, skip_padding):
     import hashlib
     import json
     import runpy
@@ -618,7 +619,8 @@ def test_zty_xcd_replays_only_reviewed_edits(tmp_path, monkeypatch):
 
     demo = ROOT / "examples/rocm"
     script = runpy.run_path(str(demo / "export_zty.py"))
-    edits = json.loads((demo / "zty_xcd_edits.json").read_bytes())
+    file = "zty_xcd_skip_padding_edits.json" if skip_padding else "zty_xcd_edits.json"
+    edits = json.loads((demo / file).read_bytes())
     module = script["MOE_MODULE"]
     assert {edit["path"] for edit in edits} == {module}
     stage = b"            dma_x_tile_to_lds(next_a_tile, lds_x_slots[next_a_slot])\n"
@@ -630,11 +632,13 @@ def test_zty_xcd_replays_only_reviewed_edits(tmp_path, monkeypatch):
     modify = script["_xcd_candidate"]
     for invalid in (before + before, after):
         with pytest.raises(ValueError, match="edit target"):
-            modify(invalid)
+            modify(invalid, skip_padding=skip_padding)
     with pytest.raises(ValueError, match="module digest"):
-        modify(before)
+        modify(before, skip_padding=skip_padding)
     monkeypatch.setitem(
-        modify.__globals__, "XCD_MODULE_SHA256", hashlib.sha256(after).hexdigest()
+        modify.__globals__,
+        "SKIP_PADDING_MODULE_SHA256" if skip_padding else "XCD_MODULE_SHA256",
+        hashlib.sha256(after).hexdigest(),
     )
 
     def read(cmd):
@@ -651,11 +655,21 @@ def test_zty_xcd_replays_only_reviewed_edits(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "check_output", read)
     task, solution = tmp_path / "kimi_moe", tmp_path / "solution"
-    args = [str(tmp_path), str(solution), "--xcd"]
+    args = [
+        str(tmp_path),
+        str(solution),
+        "--xcd-skip-padding" if skip_padding else "--xcd",
+    ]
     with pytest.raises(SystemExit):
         script["main"]([*args, "--tuned"])
     with pytest.raises(ValueError, match="one zty optimization"):
-        script["export"](tmp_path, solution, xcd=True, tuned=True)
+        script["export"](
+            tmp_path,
+            solution,
+            xcd=True,
+            tuned=not skip_padding,
+            xcd_skip_padding=skip_padding,
+        )
     script["main"]([*args, "--moe-task", str(task)])
     assert (solution / module).read_bytes() == after
     assert (task / "baseline" / module).read_bytes() == before

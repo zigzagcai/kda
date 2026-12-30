@@ -1,0 +1,77 @@
+[
+  {
+    "new": "        tx = gpu.thread_id(\"x\")\n        pid = gpu.block_id(\"x\")\n        pid_i32 = ArithValue(arith.index_cast(i32, pid))\n\n        num_valid_i32 = _global_load_i32(numids_ptr, 0)\n        num_valid_i32 = rocdl.ReadfirstlaneOp(i32, num_valid_i32).res\n        # XCD-aware remap: give each XCD a contiguous range of valid\n        # (m-block, n-block) tiles so A and B tiles are reused in its L2.\n        _nv = ArithValue(num_valid_i32)\n        _wv = (_nv >> arith.constant(7, type=i32)) << arith.constant(2, type=i32)\n        _per_xcd = (_wv + arith.constant(7, type=i32)) >> arith.constant(3, type=i32)\n        _xcd = pid_i32 & arith.constant(7, type=i32)\n        _slot = pid_i32 >> arith.constant(3, type=i32)\n        _lin = _xcd * _per_xcd + _slot\n        blk_valid = arith.andi(\n            arith.cmpi(CmpIPredicate.slt, _slot, _per_xcd),\n            arith.cmpi(CmpIPredicate.slt, _lin, _wv),\n        )\n        _lin_safe = ArithValue(arith.select(blk_valid, _lin, arith.constant(0, type=i32)))\n        bx_i32_r = _lin_safe >> arith.constant(2, type=i32)\n        by_i32_r = _lin_safe & arith.constant(3, type=i32)\n        bx = arith.index_cast(ir.IndexType.get(), bx_i32_r)\n        by = arith.index_cast(ir.IndexType.get(), by_i32_r)\n        bx_m = bx * arith.constant(tile_m, index=True)\n        bx_m_i32 = arith.index_cast(i32, bx_m)\n",
+    "old": "        tx = gpu.thread_id(\"x\")\n        by = gpu.block_id(\"x\")\n        bx = gpu.block_id(\"y\")\n        bx_m = bx * arith.constant(tile_m, index=True)\n        bx_m_i32 = arith.index_cast(i32, bx_m)\n\n        num_valid_i32 = _global_load_i32(numids_ptr, 0)\n        num_valid_i32 = rocdl.ReadfirstlaneOp(i32, num_valid_i32).res\n        blk_valid = arith.cmpi(CmpIPredicate.ult, bx_m_i32, num_valid_i32)\n",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  },
+  {
+    "new": "            grid=(num_n_blocks * num_m_blocks, 1, 1),",
+    "old": "            grid=(num_n_blocks, num_m_blocks, 1),",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  },
+  {
+    "new": "    tile_m = MXFP4_BLOCK_M\n    tile_n = 128\n    tile_k = 256\n    total_threads = 256\n    max_sorted = mxfp4_max_sorted_16384()\n    num_m_blocks = max_sorted // tile_m\n    num_n_blocks = MODEL_DIM // tile_n\n    persistent_ctas = 512\n",
+    "old": "    tile_m = MXFP4_BLOCK_M\n    tile_n = 256\n    tile_k = 256\n    total_threads = 256\n    max_sorted = mxfp4_max_sorted_16384()\n    num_m_blocks = max_sorted // tile_m\n    num_n_blocks = MODEL_DIM // tile_n\n    persistent_ctas = 256\n",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  },
+  {
+    "new": "                    cshuffle_nlane=16,",
+    "old": "                    cshuffle_nlane=32,",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  },
+  {
+    "new": "        arg_expert_ids: fx.Tensor,\n        arg_num_valid_ids: fx.Tensor,\n        arg_m_indices: fx.Tensor,\n    ):",
+    "old": "        arg_expert_ids: fx.Tensor,\n        arg_num_valid_ids: fx.Tensor,\n    ):",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  },
+  {
+    "new": "        numids_rsrc = _tensor_buffer_resource(arg_num_valid_ids, numids_nbytes)\n        m_idx_rsrc = _tensor_buffer_resource(arg_m_indices, max_sorted * 4)\n",
+    "old": "        numids_rsrc = _tensor_buffer_resource(arg_num_valid_ids, numids_nbytes)\n",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  },
+  {
+    "new": "            def _then_body():\n                gpu.barrier()\n                rocdl.sched_barrier(0)\n                # Prefetch the sorted token id of every epilogue row this thread\n                # stores (CShuffle 16 lanes -> 16 row lanes, 8 repeats).\n                _row_toks = []\n                _m_lane_ep = tx / arith.constant(16, index=True)\n                for _mr in range_constexpr(tile_m // 16):\n                    _r = bx_m + arith.constant(_mr * 16, index=True) + _m_lane_ep\n                    _row_toks.append(\n                        buffer_ops.buffer_load(m_idx_rsrc, _r, vec_width=1, dtype=i32)\n                    )\n                stage_a_scale_tile(0, 0)\n",
+    "old": "            def _then_body():\n                gpu.barrier()\n                rocdl.sched_barrier(0)\n                stage_a_scale_tile(0, 0)\n",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  },
+  {
+    "new": "                    precompute_row=_row_valid_pre,",
+    "old": "                    precompute_row=None,",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  },
+  {
+    "new": "                def _row_valid_pre(*, row_local, row):\n                    # Padding rows are never read by the scatter/reduce.\n                    tok = _row_toks.pop(0)\n                    return (None, arith.cmpi(CmpIPredicate.ult, tok, arith.constant(TOKEN, type=i32)))\n\n                c_shuffle_epilog(\n                    arith=arith,",
+    "old": "                c_shuffle_epilog(\n                    arith=arith,",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  },
+  {
+    "new": "        expert_ids: fx.Tensor,\n        num_valid_ids: fx.Tensor,\n        m_indices: fx.Tensor,\n        stream: fx.Stream,\n    ):",
+    "old": "        expert_ids: fx.Tensor,\n        num_valid_ids: fx.Tensor,\n        stream: fx.Stream,\n    ):",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  },
+  {
+    "new": "            expert_ids,\n            num_valid_ids,\n            m_indices,\n            value_attrs=gemm2_agpr_value_attrs,",
+    "old": "            expert_ids,\n            num_valid_ids,\n            value_attrs=gemm2_agpr_value_attrs,",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  },
+  {
+    "new": "    flat_out_q: torch.Tensor | None = None,\n    flat_out_scale: torch.Tensor | None = None,\n    m_indices: torch.Tensor | None = None,\n) -> tuple[torch.Tensor, torch.Tensor]:\n    \"\"\"FlyDSL candidate for aiter's fixed Kimi GEMM2 MXFP4-output kernel.\"\"\"\n    if m_indices is None:\n        # Without row validity info, treat every sorted row as a real row.\n        m_indices = torch.zeros(\n            (inter_sorted_quant.shape[0],), dtype=torch.int32, device=inter_sorted_quant.device\n        )",
+    "old": "    flat_out_q: torch.Tensor | None = None,\n    flat_out_scale: torch.Tensor | None = None,\n) -> tuple[torch.Tensor, torch.Tensor]:\n    \"\"\"FlyDSL candidate for aiter's fixed Kimi GEMM2 MXFP4-output kernel.\"\"\"",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  },
+  {
+    "new": "        sorted_expert_ids.view(-1),\n        cumsum_tensor.view(-1),\n        m_indices.view(-1),\n        torch.cuda.current_stream(),\n    )\n    _run_compiled(compile_kimi_mxfp4_gemm2_mxfp4out_16384(), args)",
+    "old": "        sorted_expert_ids.view(-1),\n        cumsum_tensor.view(-1),\n        torch.cuda.current_stream(),\n    )\n    _run_compiled(compile_kimi_mxfp4_gemm2_mxfp4out_16384(), args)",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  },
+  {
+    "new": "        sorted_expert_ids=sort.sorted_expert_ids,\n        cumsum_tensor=sort.cumsum_tensor,\n        m_indices=sort.m_indices,\n    )\n\n    return kimi_mxfp4_scatter_reduce_q_16384(",
+    "old": "        sorted_expert_ids=sort.sorted_expert_ids,\n        cumsum_tensor=sort.cumsum_tensor,\n    )\n\n    return kimi_mxfp4_scatter_reduce_q_16384(",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  },
+  {
+    "new": "        # Process several work items per iteration so their dependent\n        # gather loads overlap instead of serializing per item.\n        _unroll = 3\n        for work in range(global_tid, arith.index(total_work), arith.index(total_threads * _unroll)):\n            work_base_i32 = ArithValue(arith.index_cast(i32, work))\n            items = []\n            for u in range_constexpr(_unroll):\n                work_i32 = work_base_i32 + arith.constant(u * total_threads, type=i32)\n                in_range = arith.cmpi(CmpIPredicate.slt, work_i32, arith.constant(total_work, type=i32))\n\n                r0 = work_i32\n                n_lane_v = r0 % arith.constant(n_lane, type=i32)\n                r1 = r0 // arith.constant(n_lane, type=i32)\n                k_lane_v = r1 % arith.constant(k_lane, type=i32)\n                r2 = r1 >> arith.constant(2, type=i32)\n                ku = r2 % arith.constant(c_k1, type=i32)\n                r3 = r2 // arith.constant(c_k1, type=i32)\n                mi = r3 % arith.constant(c_m1, type=i32)\n                chunk = r3 // arith.constant(c_m1, type=i32)\n\n                valid_chunk = arith.cmpi(CmpIPredicate.slt, chunk, actual_n_chunks)\n                stis = []\n                for im_a in range_constexpr(mn_pack):\n                    sorted_row = (\n                        chunk * arith.constant(block_m, type=i32)\n                        + (mi * arith.constant(mn_pack, type=i32) + arith.constant(im_a, type=i32))\n                        * arith.constant(16, type=i32)\n                        + n_lane_v\n                    )\n                    row_valid = arith.cmpi(CmpIPredicate.slt, sorted_row, actual_sorted)\n                    stis.append(\n                        buffer_ops.buffer_load(sorted_rsrc, sorted_row, vec_width=1, dtype=i32, mask=row_valid)\n                    )\n                items.append((work_i32, in_range, valid_chunk, ku, k_lane_v, stis))\n\n            results = []\n            for u in range_constexpr(_unroll):\n                work_i32, in_range, valid_chunk, ku, k_lane_v, stis = items[u]\n                tok_ids = []\n                for im_a in range_constexpr(mn_pack):\n                    tid = ArithValue(stis[im_a]) & c_mask_token\n                    tid = arith.select(arith.cmpi(CmpIPredicate.slt, tid, c_token), tid, c0_i32)\n                    tok_ids.append(tid)\n                bytes_u = []\n                for ikxdl in range_constexpr(k_pack):\n                    for im_a in range_constexpr(mn_pack):\n                        k_idx = (\n                            ku * arith.constant(k_pack * 4, type=i32)\n                            + arith.constant(ikxdl * 4, type=i32)\n                            + k_lane_v\n                        )\n                        scale_idx = tok_ids[im_a] * arith.constant(a_scale_cols, type=i32) + k_idx\n                        b = buffer_ops.buffer_load(scale_rsrc, scale_idx, vec_width=1, dtype=i8, cache_modifier=4)\n                        bytes_u.append((ikxdl, im_a, b))\n                results.append(bytes_u)\n\n            for u in range_constexpr(_unroll):\n                work_i32, in_range, valid_chunk, ku, k_lane_v, stis = items[u]\n                packed = c0_i32\n                for ikxdl, im_a, b in results[u]:\n                    b_i32 = ArithValue(b).extui(i32)\n                    packed = packed | (b_i32 << arith.constant((ikxdl * mn_pack + im_a) * 8, type=i32))\n                out_val = arith.select(valid_chunk, packed, c0_i32)\n                _if = scf.IfOp(in_range)\n                with ir.InsertionPoint(_if.then_block):\n                    buffer_ops.buffer_store(out_val, out_rsrc, work_i32)\n                    scf.YieldOp([])\n",
+    "old": "        for work in range(global_tid, arith.index(total_work), arith.index(total_threads)):\n            work_i32 = arith.index_cast(i32, work)\n            buffer_ops.buffer_store(c0_i32, out_rsrc, work_i32)\n\n            r0 = work_i32\n            n_lane_v = r0 % arith.constant(n_lane, type=i32)\n            r1 = r0 // arith.constant(n_lane, type=i32)\n            k_lane_v = r1 % arith.constant(k_lane, type=i32)\n            r2 = r1 >> arith.constant(2, type=i32)\n            ku = r2 % arith.constant(c_k1, type=i32)\n            r3 = r2 // arith.constant(c_k1, type=i32)\n            mi = r3 % arith.constant(c_m1, type=i32)\n            chunk = r3 // arith.constant(c_m1, type=i32)\n\n            valid_chunk = arith.cmpi(CmpIPredicate.slt, chunk, actual_n_chunks)\n            _if = scf.IfOp(valid_chunk)\n            with ir.InsertionPoint(_if.then_block):\n                tok_ids = []\n                for im_a in range_constexpr(mn_pack):\n                    sorted_row = (\n                        chunk * arith.constant(block_m, type=i32)\n                        + (mi * arith.constant(mn_pack, type=i32) + arith.constant(im_a, type=i32))\n                        * arith.constant(16, type=i32)\n                        + n_lane_v\n                    )\n                    row_valid = arith.cmpi(CmpIPredicate.slt, sorted_row, actual_sorted)\n                    sti = buffer_ops.buffer_load(sorted_rsrc, sorted_row, vec_width=1, dtype=i32, mask=row_valid)\n                    tid = sti & c_mask_token\n                    tid = arith.select(arith.cmpi(CmpIPredicate.slt, tid, c_token), tid, c0_i32)\n                    tok_ids.append(tid)\n\n                packed = c0_i32\n                for ikxdl in range_constexpr(k_pack):\n                    for im_a in range_constexpr(mn_pack):\n                        k_idx = (\n                            ku * arith.constant(k_pack * 4, type=i32)\n                            + arith.constant(ikxdl * 4, type=i32)\n                            + k_lane_v\n                        )\n                        scale_idx = tok_ids[im_a] * arith.constant(a_scale_cols, type=i32) + k_idx\n                        b = buffer_ops.buffer_load(scale_rsrc, scale_idx, vec_width=1, dtype=i8, cache_modifier=4)\n                        b_i32 = ArithValue(b).extui(i32)\n                        packed = packed | (b_i32 << arith.constant((ikxdl * mn_pack + im_a) * 8, type=i32))\n\n                buffer_ops.buffer_store(packed, out_rsrc, work_i32)\n                scf.YieldOp([])\n",
+    "path": "kimi_fp4_moe_16384_opt_simplify.py"
+  }
+]

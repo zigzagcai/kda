@@ -20,6 +20,9 @@ MOE_MODULE = "kimi_fp4_moe_16384_opt_simplify.py"
 BM16_MODULE = "kimi_fp4_moe_small_bm16.py"
 BM16_HELPERS = "kimi_fp4_moe_16384_opt.py"
 XCD_MODULE_SHA256 = "c6a71df67bbc5fdf16225791d8d3b6ec4c34e9ccf76f8300ed488867d2ac3a15"
+SKIP_PADDING_MODULE_SHA256 = (
+    "e621e8a95fd6d4b196aaf0b74056f8c2a3f25c1e56f7a401dbff5ca58ddc77ba"
+)
 SOURCES = (
     "LICENSE",
     "kimi_fp4_moe_16384.py",
@@ -108,14 +111,19 @@ def _tune_gemm2(data: bytes) -> bytes:
     return head + start + body + end + tail
 
 
-def _xcd_candidate(data: bytes) -> bytes:
+def _xcd_candidate(data: bytes, *, skip_padding=False) -> bytes:
     """Replay the reviewed ATOM agent edits on the synchronized source."""
-    for edit in json.loads((ROOT / "zty_xcd_edits.json").read_bytes()):
+    edits, expected = (
+        ("zty_xcd_skip_padding_edits.json", SKIP_PADDING_MODULE_SHA256)
+        if skip_padding
+        else ("zty_xcd_edits.json", XCD_MODULE_SHA256)
+    )
+    for edit in json.loads((ROOT / edits).read_bytes()):
         old, new = edit["old"].encode(), edit["new"].encode()
         if edit["path"] != MOE_MODULE or data.count(old) != 1:
             raise ValueError("Unexpected zty XCD edit target")
         data = data.replace(old, new, 1)
-    if hashlib.sha256(data).hexdigest() != XCD_MODULE_SHA256:
+    if hashlib.sha256(data).hexdigest() != expected:
         raise ValueError("Unexpected zty XCD module digest")
     return data
 
@@ -210,11 +218,12 @@ def export(
     full_moe: bool = False,
     tuned: bool = False,
     xcd: bool = False,
+    xcd_skip_padding: bool = False,
     bm16: str | None = None,
 ) -> None:
     if bm16 not in (None, "atomic", "ordered"):
         raise ValueError("expected atomic or ordered BM16")
-    if sum((tuned, xcd, bool(bm16))) > 1:
+    if sum((tuned, xcd, xcd_skip_padding, bool(bm16))) > 1:
         raise ValueError("Choose one zty optimization")
     # Never import the checkout or execute its GPU selection or benchmark scripts.
     names = SOURCES
@@ -237,8 +246,10 @@ def export(
         blobs[MOE_MODULE] = _protect_lds(blobs[MOE_MODULE])
     if tuned:
         blobs[MOE_MODULE] = _tune_gemm2(blobs[MOE_MODULE])
-    if xcd:
-        blobs[MOE_MODULE] = _xcd_candidate(blobs[MOE_MODULE])
+    if xcd or xcd_skip_padding:
+        blobs[MOE_MODULE] = _xcd_candidate(
+            blobs[MOE_MODULE], skip_padding=xcd_skip_padding
+        )
     solution.mkdir(parents=True)
     for name, data in blobs.items():
         path = solution / name
@@ -246,7 +257,7 @@ def export(
         path.write_bytes(data)
     if bm16:
         return
-    entry = FULL_MOE if full_moe or tuned or xcd else SCATTER
+    entry = FULL_MOE if full_moe or tuned or xcd or xcd_skip_padding else SCATTER
     (solution / "kernel.py").write_text(
         "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n"
         "# SPDX-License-Identifier: Apache-2.0\n"
@@ -324,6 +335,11 @@ def main(argv=None):
         help="export the full MoE agent candidate with XCD tile scheduling, retiled GEMM2 and scale sorting",
     )
     optimization.add_argument(
+        "--xcd-skip-padding",
+        action="store_true",
+        help="export the second full MoE design with XCD scheduling, pipelined scales and masked GEMM2 output",
+    )
+    optimization.add_argument(
         "--bm16",
         choices=("ordered", "atomic"),
         help="small MoE at 4..128 tokens, ordered for scoring or synchronized atomic for diagnostics",
@@ -350,6 +366,7 @@ def main(argv=None):
         full_moe=baseline is not None,
         tuned=args.tuned,
         xcd=args.xcd,
+        xcd_skip_padding=args.xcd_skip_padding,
         bm16=args.bm16,
     )
     if args.moe_task is not None:

@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Stress the two trusted full MoE exports on one allocated MI355X.
+"""Stress the trusted full MoE exports on one allocated MI355X.
 
-For untrusted candidates, use judge.py instead. This probe imports both
+For untrusted candidates, use judge.py instead. This probe imports trusted
 implementations in one process, checks all rows against a PyTorch oracle,
 and exercises extreme route populations on an already captured HIP graph.
 """
@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import importlib
 import importlib.util
+import itertools
 import json
 import statistics
 import sys
@@ -26,6 +27,7 @@ from kda.harness import hip_timer, rocm
 
 BASELINE = "3ca07a244d1c697a2e17acaf9f246d8229a9c7b0c657867c5223d35bc2b226ce"
 XCD = "18530663c6da159f1e1ddac403f0155476653a7635ad949395a77e2b16335549"
+SKIP_PADDING = "b85d2c23b5bb3216e850669baf9d0c4247d4b75281e3bde6e5f53ee631daae0f"
 
 
 def _verify(folder, expected):
@@ -38,20 +40,32 @@ def _verify(folder, expected):
         raise ValueError(f"expected the pinned export in {folder}")
 
 
-def _implementations(baseline, solution):
+def _load(name, folder):
+    spec = importlib.util.spec_from_file_location(name, folder / MOE_MODULE)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _implementations(baseline, solution, skip_padding=None):
     _verify(baseline, BASELINE)
     _verify(solution, XCD)
-    # All helpers are identical. Load the two distinct implementations
-    # under separate Python module names and verify their JIT keys below.
-    sys.path.insert(0, str(solution))
+    if skip_padding is not None:
+        _verify(skip_padding, SKIP_PADDING)
+    # All helpers are identical. Load each implementation under a separate
+    # Python module name and verify the JIT keys before measuring it.
+    first = skip_padding or solution
+    sys.path.insert(0, str(first))
     candidate = importlib.import_module(Path(MOE_MODULE).stem)
-    spec = importlib.util.spec_from_file_location("zty_baseline", baseline / MOE_MODULE)
-    stock = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = stock
-    spec.loader.exec_module(stock)
-    if Path(candidate.__file__).resolve() != solution / MOE_MODULE:
+    if Path(candidate.__file__).resolve() != first / MOE_MODULE:
         raise ValueError("unexpected FlyDSL module resolution")
-    return stock, candidate
+    modules = {"baseline": _load("zty_baseline", baseline)}
+    if skip_padding is not None:
+        modules.update(skip_padding=candidate, xcd=_load("zty_xcd", solution))
+    else:
+        modules["xcd"] = candidate
+    return modules
 
 
 def _keys(modules):
@@ -61,10 +75,10 @@ def _keys(modules):
         "compile_kimi_mxfp4_gemm2_mxfp4out_16384",
         "compile_kimi_mxfp4_sort_scales_16384",
     ):
-        pair = [getattr(module, name)().manager_key for module in modules]
-        if not all(pair) or pair[0] == pair[1]:
+        values = [getattr(module, name)().manager_key for module in modules]
+        if not all(values) or len(set(values)) != len(values):
             raise ValueError(f"expected distinct FlyDSL JIT cache keys for {name}")
-        keys[name] = pair
+        keys[name] = values
     return keys
 
 
@@ -95,10 +109,9 @@ def _same(actual, expected):
 
 def _timings(functions, args, device, index, balanced):
     samples = {name: {"graph": [], "eager": []} for name in functions}
-    for trial in range(8):
-        order = list(functions)
-        if (index + trial + int(balanced)) % 2:
-            order.reverse()
+    permutations = tuple(itertools.permutations(functions))
+    for trial in range(8 if len(functions) == 2 else 12):
+        order = permutations[(index + trial + int(balanced)) % len(permutations)]
         modes = ["graph", "eager"]
         if (index + trial // 2) % 2:
             modes.reverse()
@@ -122,22 +135,42 @@ def _timings(functions, args, device, index, balanced):
         }
         for name, group in samples.items()
     }
-    speedup = {
-        mode: ms / medians["xcd"][mode] for mode, ms in medians["baseline"].items()
+    selected = "skip_padding" if "skip_padding" in functions else "xcd"
+
+    def ratios(base):
+        return {
+            mode: ms / medians[selected][mode] for mode, ms in medians[base].items()
+        }
+
+    result = {
+        "samples_ms": samples,
+        "median_ms": medians,
+        "speedup": ratios("baseline"),
     }
-    return {"samples_ms": samples, "median_ms": medians, "speedup": speedup}
+    if selected == "skip_padding":
+        result["speedup_over_xcd"] = ratios("xcd")
+    return result
 
 
-def _case(modules, device, index, balanced):
-    seed = 95401 + index + 8 * int(balanced)
+def _case(modules, device, index, balanced, seed_base):
+    seed = seed_base + index + 8 * int(balanced)
     args, matrices = inputs(seed, device, balanced)
     x, _, _, ids, weights, _, _ = args
-    stock, candidate = (getattr(module, FULL_MOE) for module in modules)
+    functions = {name: getattr(module, FULL_MOE) for name, module in modules.items()}
+    stock = functions["baseline"]
+    selected = "skip_padding" if "skip_padding" in functions else "xcd"
+    candidate = functions[selected]
+
+    def check_eager(expected):
+        for name, fn in functions.items():
+            if name != "baseline":
+                _same(fn(*args), expected)
+
     if index % 2:
         candidate(*args)
     original = stock(*args)
-    _same(candidate(*args), original)
-    keys = _keys(modules)
+    check_eager(original)
+    keys = _keys(modules.values())
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=torch.cuda.current_stream(device)):
         out = candidate(*args)
@@ -158,16 +191,33 @@ def _case(modules, device, index, balanced):
     flip()
     changed = stock(*args)
     _same(out, changed)
-    _same(candidate(*args), changed)
+    check_eager(changed)
     if torch.equal(changed, original):
         raise ValueError("changed graph inputs had no effect")
     metrics["changed"] = compare()
     flip()
     _same(out, original)
+    # Replace one complete expert, including the scale bytes. Restore it
+    # and replay the same graph before testing extreme routing.
+    saved_expert = []
+    for position in (1, 2, 5, 6):
+        buf = args[position]
+        saved_expert.append(buf[384].clone())
+        buf[384].copy_(buf[3])
+    graph.replay()
+    altered = stock(*args)
+    _same(out, altered)
+    check_eager(altered)
+    if torch.equal(altered, original):
+        raise ValueError("changed projection weights had no effect")
+    for position, buf in zip((1, 2, 5, 6), saved_expert, strict=True):
+        args[position][384].copy_(buf)
+    graph.replay()
+    _same(out, original)
     saved = ids.clone()
     for blocks in (1152, 1533) if index % 2 else (1533, 1152):
         ids[:, 1:] = extreme_routes(blocks, device)
-        sorted_ids = modules[1].kimi_mxfp4_sort_16384(ids, weights)
+        sorted_ids = modules[selected].kimi_mxfp4_sort_16384(ids, weights)
         if sorted_ids.cumsum_tensor.item() != blocks * 128:
             raise ValueError("unexpected valid row count from the device sort")
         expected = stock(*args)
@@ -176,14 +226,12 @@ def _case(modules, device, index, balanced):
         for _ in range(4):
             graph.replay()
             _same(out, expected)
-        _same(candidate(*args), expected)
+        check_eager(expected)
         metrics[str(blocks)] = compare()
     ids.copy_(saved)
     graph.replay()
     _same(out, original)
-    times = _timings(
-        {"baseline": stock, "xcd": candidate}, args, device, index, balanced
-    )
+    times = _timings(functions, args, device, index, balanced)
     return {
         "seed": seed,
         "balanced": balanced,
@@ -198,6 +246,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("solution", type=Path)
+    parser.add_argument(
+        "--skip-padding", type=Path, help="third export from --xcd-skip-padding"
+    )
+    parser.add_argument("--seed-base", type=int, default=95401)
     parser.add_argument("--index", type=int, default=0, choices=range(8))
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -214,23 +266,36 @@ def main():
         or version("flydsl") != "0.2.2+zty.c9e477e"
     ):
         parser.error("use the pinned zty_dev_moe worker on gfx950")
-    modules = _implementations(args.baseline.resolve(), args.solution.resolve())
+    modules = _implementations(
+        args.baseline.resolve(),
+        args.solution.resolve(),
+        args.skip_padding.resolve() if args.skip_padding else None,
+    )
     device = torch.device("cuda:0")
     results = []
     for offset in range(2):
         with torch.cuda.stream(torch.cuda.Stream(device=device)):
             results.append(
-                _case(modules, device, args.index, bool((args.index + offset) % 2))
+                _case(
+                    modules,
+                    device,
+                    args.index,
+                    bool((args.index + offset) % 2),
+                    args.seed_base,
+                )
             )
         torch.cuda.synchronize()
     report = {
         "baseline": BASELINE,
-        "artifact_digest": XCD,
+        "artifact_digest": SKIP_PADDING if args.skip_padding else XCD,
+        "implementations": list(modules),
         "cases": results,
         "flydsl": version("flydsl"),
         "hip": torch.version.hip,
         "timer": hip_timer.NAME,
     }
+    if args.skip_padding:
+        report["xcd"] = XCD
     with args.out.open("x") as stream:
         json.dump(report, stream, allow_nan=False, indent=2)
     for row in results:

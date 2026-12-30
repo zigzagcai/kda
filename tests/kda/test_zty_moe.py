@@ -42,6 +42,41 @@ def test_xcd_check_rejects_stale_code_or_reused_jit_keys(xcd, tmp_path):
     )
     with pytest.raises(ValueError, match="distinct FlyDSL"):
         xcd["_keys"]((module, module))
+    other = SimpleNamespace(
+        compile_kimi_mxfp4_gemm1_16384=lambda: SimpleNamespace(manager_key="b")
+    )
+    with pytest.raises(ValueError, match="distinct FlyDSL"):
+        xcd["_keys"]((module, other, other))
+
+
+@pytest.mark.parametrize("third", [True, False])
+def test_xcd_rotates_all_execution_orders_and_compares_to_both_controls(
+    xcd, monkeypatch, third
+):
+    import itertools
+    from collections import Counter
+
+    calls = {True: [], False: []}
+
+    def measure(torch, device, fn, args, *, graph, **kw):
+        calls[graph].append(fn)
+        return [fn] * kw["iters"]
+
+    monkeypatch.setattr(xcd["hip_timer"], "time_reference", measure)
+    functions = {"baseline": 3.0, "xcd": 2.0}
+    if third:
+        functions["skip_padding"] = 1.0
+    result = xcd["_timings"](functions, (), "cpu", 5, True)
+    for mode, graph in (("graph", True), ("eager", False)):
+        assert result["speedup"][mode] == (3 if third else 1.5)
+        if third:
+            assert result["speedup_over_xcd"][mode] == 2
+        else:
+            assert "speedup_over_xcd" not in result
+        orders = Counter(itertools.batched(calls[graph], len(functions)))
+        assert orders == dict.fromkeys(
+            itertools.permutations(functions.values()), 2 if third else 4
+        )
 
 
 def test_mxfp4_nibble_order_scales_and_ties():
