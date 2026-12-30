@@ -90,6 +90,10 @@ uv run --no-default-groups --with setuptools python -m kda.export \
   --ledger "$score/ledger.csv" --config "$WORK/release.toml" --output "$output"
 ```
 
+To package the [tuned down projection](flydsl.md#tuned-zty_dev_moe-down-projection),
+select `score="$WORK/tuned-cuda_graph"` and a new output directory. Keep
+the ledger and submission from that same successful judge run.
+
 For a Linux x86-64 worker using Python 3.12, prepare the loader in its
 own directory. Use the allocated UUID and corresponding `render` node from
 the [integration probe](flydsl.md#check-all-rows-and-graph-input-changes).
@@ -123,6 +127,10 @@ cosine similarity against PyTorch across those four checks was
 0.99999984. All four bundles pinned to the zty worker rejected FlyDSL
 0.6.0. With seed 91013 the source and packaged MoE reported identical
 PyTorch error metrics for both the original and the changed inputs.
+The tuned export reproduced those checks on seed 95070 with its own
+source. On seed 95071, the loader kept the baseline and tuned packages
+in separate namespaces in the same process. The tuned graph matched
+the packaged baseline bit for bit across ten input and route changes.
 The tests used local packages only.
 
 ## Publish

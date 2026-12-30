@@ -496,3 +496,63 @@ def test_zty_export_binds_the_commit_and_skips_benchmark_scripts(tmp_path, monke
     assert task.spec.workspace.baseline == "baseline"
     assert script["FULL_MOE"] in (full / "baseline/kernel.py").read_text()
     assert (full / "oracle.py").is_file()
+
+
+def test_zty_tuned_changes_only_the_submitted_down_projection(tmp_path, monkeypatch):
+    import runpy
+    import subprocess
+
+    script = runpy.run_path(str(ROOT / "examples/rocm/export_zty.py"))
+    module = "kimi_fp4_moe_16384_opt_simplify.py"
+    settings = (
+        b"    tile_n = 256\n"
+        b"    persistent_ctas = 256\n"
+        b'    module_name = "gemm_v8_dppamax"\n'
+        b"                    cshuffle_nlane=32,\n"
+    )
+    start = b"def compile_kimi_mxfp4_gemm2_mxfp4out_16384():\n"
+    end = b"\ndef kimi_mxfp4_gemm2_mxfp4out_16384(\n"
+    stage = b"            dma_x_tile_to_lds(next_a_tile, lds_x_slots[next_a_slot])\n"
+    raw = stage + settings + start + settings + end + settings
+
+    def read(cmd):
+        sha, name = cmd[5].split(":")
+        assert sha == script["REVISION"]
+        if name == module:
+            return raw
+        if name == "kimi_fp4_moe_16384.py":
+            return (
+                b"TOKEN=16384\nMODEL_DIM=7168\nINTER_DIM=512\n"
+                b"EXPERTS=385\nTOPK=9\ndef _run_compiled(fn,args): fn(*args)\n"
+            )
+        return b""
+
+    monkeypatch.setattr(subprocess, "check_output", read)
+    solution = tmp_path / "candidate"
+    task = tmp_path / "kimi_moe"
+    script["export"](tmp_path, solution, tuned=True)
+    script["export_moe_task"](tmp_path, task)
+    baseline = task / "baseline"
+    assert (baseline / module).read_bytes() == script["_protect_lds"](raw)
+    assert script["FULL_MOE"] in (solution / "kernel.py").read_text()
+    for name in (*script["SOURCES"], "kernel.py"):
+        if name != module:
+            assert (solution / name).read_bytes() == (baseline / name).read_bytes()
+    tuned = (solution / module).read_bytes()
+    assert tuned == (
+        script["_protect_lds"](stage) + settings + start + b"    tile_n = 128\n"
+        b"    persistent_ctas = 512\n"
+        b'    module_name = "gemm_v8_dppamax_tn128"\n'
+        b"                    cshuffle_nlane=16,\n" + end + settings
+    )
+    tune = script["_tune_gemm2"]
+    for invalid in (raw.replace(start, b""), raw + end, stage + end + start):
+        with pytest.raises(ValueError, match="GEMM2 boundaries"):
+            tune(invalid)
+    for invalid in (
+        tuned,
+        raw.replace(end, settings + end),
+        raw.replace(b"32,", b"4,"),
+    ):
+        with pytest.raises(ValueError, match="GEMM2 setting"):
+            tune(invalid)

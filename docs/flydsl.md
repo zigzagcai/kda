@@ -121,6 +121,12 @@ export DEMO="$KDA/examples/rocm"
 "$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/moe" --moe-task "$WORK/kimi_moe"
 "$PY" "$DEMO/judge.py" "$WORK/moe-score" --task kimi_moe \
   --zty-checkout "$ZTY" --solution "$WORK/moe"
+
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/tuned" --tuned
+for mode in cuda_graph eager; do
+  "$PY" "$DEMO/judge.py" "$WORK/tuned-$mode" --task kimi_moe \
+    --mode "$mode" --zty-checkout "$ZTY" --solution "$WORK/tuned"
+done
 ```
 
 Each judge directory includes `report.json`, `ledger.csv`, per-workload
@@ -135,6 +141,13 @@ it against a separate PyTorch implementation once per routing distribution,
 and compares the isolated candidate with the baseline at zero tolerance.
 The initial candidate and baseline run the same code, so expect a ratio
 near 1. A failed correctness check exits nonzero.
+
+`--tuned` exports the full MI355X candidate even without `--moe-task`.
+Combining the two options creates a tuned solution and an independent
+task with the original synchronized baseline. To inspect the changes,
+compare the two exported `kimi_fp4_moe_16384_opt_simplify.py` files
+in `$WORK/moe` and `$WORK/tuned`. To repeat the check below, mount
+`$WORK/tuned` as the solution.
 
 The [exporter](../examples/rocm/export_zty.py) reads a fixed list of Git
 blobs, including the original license. It extracts the five constants and
@@ -276,6 +289,44 @@ In the standard uv worker the full task scored 1.004× against the same
 implementation, the judge rejected the all-zero candidate, scatter
 scored 3.398× and the residual scored 1.133×.
 
+### Tuned zty_dev_moe down projection
+
+The `--tuned` candidate halves the second projection's N tile from
+256 to 128 and its C-shuffle lane count from 32 to 16. It doubles the
+persistent grid from 256 to 512 workgroups and gives the specialization
+a distinct JIT name. It retains the 128/128 AGPR split, GEMM1 barrier,
+quantization and route order. This configuration is specific to the
+385-expert task. In a sweep of eight MI355X cards with seeds 92031–92038,
+the median GEMM2 graph time went from 0.875 to 0.709 ms. A second sweep
+with seeds 93030–93037 also favored this configuration for full MoE.
+
+The standard KDA judge on one MI355X measured the complete pipeline in
+milliseconds. Both workloads passed the exact comparison in both modes.
+
+| HIP timing | Routing | Baseline | Tuned | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| Graph | Original | 1.9173 | 1.7616 | 1.088× |
+| Graph | Normalized | 1.9171 | 1.7703 | 1.083× |
+| Eager | Original | 1.9118 | 1.7457 | 1.095× |
+| Eager | Normalized | 1.9066 | 1.7414 | 1.095× |
+
+In a separate eight-card run, each card used both routing distributions
+on different seeds (94041–94048 and 94049–94056 respectively). All 512
+graph replays and 16 replays with changed activations, IDs and weights
+matched the corresponding synchronized eager baseline bit for bit. Across
+32 full PyTorch checks the lowest cosine similarity was 0.99999963
+and relative L2 error stayed below 0.000861.
+
+For each card and distribution, we alternated implementation order for
+eight rounds, with four warmups and 21 HIP event samples per measurement.
+We took the median of round medians for each implementation, then the
+median of the 16 paired ratios. Graph replay sped up by 1.088× (range
+1.076–1.091×) and eager by 1.091× (range 1.078–1.097×). These are
+synthetic full-MoE measurements. They exclude attention, communication
+and serving overhead.
+
+### Kimi-K3.1-Pro reduction
+
 The separate Kimi-K3.1-Pro reduction passed the standard judge in both
 graph and eager mode. The geometric means against Triton were 1.206×
 and 1.185×, respectively. A candidate rounding after each addition was
@@ -359,7 +410,16 @@ The reduction source SHA-256 for the third run was
 The tuned reduction SHA-256 is
 `51aac417c4a2d3f043dc497fc8fe93dea7693539da6fe0c27e44a48774183eea`.
 
-The exported full implementation SHA-256 was
+The synchronized full implementation SHA-256 was
 `d51ab3a5a771a54c4bd72ec7965b142e7c0bcfc007587341df3378eb76dc7c75`.
+The `--tuned` implementation SHA-256 was
+`2c27862d4a997ed68630ef78d14de824586c6a3413d1b8cf4db42805b1887ff4`.
+For both tuned judge runs the submission digest was
+`bb1553c8194de6ea2475c3011596adba9ea493cdc54b9db077876001e242579e`.
+The benchmark snapshots were
+`5f1b3473013e43d19532db71d54c2415ddd5ae5f23ff779add71ab5ce7607c48`
+for graph and
+`f9b698fc9eed3e0b32d6892934b1d235d71ea2b3f697b9f0c868f4b1ca51f396`
+for eager.
 Include the compiler and image, benchmark snapshot and submission hashes
 when sharing new measurements.

@@ -61,7 +61,38 @@ def _protect_lds(data: bytes) -> bytes:
     )
 
 
-def export(checkout: Path, solution: Path, *, full_moe: bool = False) -> None:
+def _tune_gemm2(data: bytes) -> bytes:
+    """Retile only the pinned MI355X down projection and give it a new JIT name."""
+    start = b"\ndef compile_kimi_mxfp4_gemm2_mxfp4out_16384():\n"
+    end = b"\ndef kimi_mxfp4_gemm2_mxfp4out_16384(\n"
+    if (
+        data.count(start) != 1
+        or data.count(end) != 1
+        or data.index(start) >= data.index(end)
+    ):
+        raise ValueError("Unexpected zty GEMM2 boundaries")
+    head, _, rest = data.partition(start)
+    body, _, tail = rest.partition(end)
+    # Halve the N tile and its C-shuffle width together. Double the persistent
+    # grid to cover the additional tiles while keeping the same AGPR split.
+    for old, new in (
+        (b"    tile_n = 256\n", b"    tile_n = 128\n"),
+        (b"    persistent_ctas = 256\n", b"    persistent_ctas = 512\n"),
+        (
+            b"                    cshuffle_nlane=32,\n",
+            b"                    cshuffle_nlane=16,\n",
+        ),
+        (b'_v8_dppamax"\n', b'_v8_dppamax_tn128"\n'),
+    ):
+        if body.count(old) != 1:
+            raise ValueError(f"Unexpected zty GEMM2 setting {old!r}")
+        body = body.replace(old, new)
+    return head + start + body + end + tail
+
+
+def export(
+    checkout: Path, solution: Path, *, full_moe: bool = False, tuned: bool = False
+) -> None:
     # Never import the checkout or execute its GPU selection or benchmark scripts.
     blobs = {
         name: subprocess.check_output(
@@ -73,12 +104,14 @@ def export(checkout: Path, solution: Path, *, full_moe: bool = False) -> None:
     blobs[shared] = _helpers(blobs[shared])
     moe = "kimi_fp4_moe_16384_opt_simplify.py"
     blobs[moe] = _protect_lds(blobs[moe])
+    if tuned:
+        blobs[moe] = _tune_gemm2(blobs[moe])
     solution.mkdir(parents=True)
     for name, data in blobs.items():
         path = solution / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
-    entry = FULL_MOE if full_moe else SCATTER
+    entry = FULL_MOE if full_moe or tuned else SCATTER
     (solution / "kernel.py").write_text(
         "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n"
         "# SPDX-License-Identifier: Apache-2.0\n"
@@ -111,10 +144,20 @@ if __name__ == "__main__":
         type=Path,
         help="export full MoE and stage its task in a new directory",
     )
+    parser.add_argument(
+        "--tuned",
+        action="store_true",
+        help="export full MoE with MI355X GEMM2 tuning in the candidate only",
+    )
     args = parser.parse_args()
     if args.moe_task is not None and args.moe_task.name != "kimi_moe":
         parser.error("--moe-task requires a new directory named kimi_moe")
-    export(args.checkout, args.solution, full_moe=args.moe_task is not None)
+    export(
+        args.checkout,
+        args.solution,
+        full_moe=args.moe_task is not None,
+        tuned=args.tuned,
+    )
     if args.moe_task is not None:
         export_moe_task(args.checkout, args.moe_task)
     print(f"{REVISION} -> {args.solution}")

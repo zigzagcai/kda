@@ -57,6 +57,15 @@ numerics. Report any such change against an independent reference and use
 only the stated task tolerances. A microbenchmark cannot establish model
 quality or throughput.
 
+For a down-projection tiling experiment, keep the C-shuffle width
+consistent with the N tile and check that the grid covers every tile.
+The pinned 385-expert GEMM2 ran faster on MI355X with a 128-column tile,
+16 C-shuffle lanes and 512 persistent workgroups. Compare packed outputs
+and scales on valid sorted rows, then check the full BF16 result and
+replay with changed routes. Preserve the GEMM1 workgroup barrier before
+reusing an LDS slot. Per-wave waits alone can leave other waves reading
+the previous tile.
+
 For Kimi-K3.1-Pro, identify the actual serving path from the trace.
 For example, the unmasked BF16 epilogue after the latent expert down
 projection reduces 16 preweighted rows of width 3584 in route order
