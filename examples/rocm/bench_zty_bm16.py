@@ -19,8 +19,8 @@ from kimi_bm16 import atom_cases as cases
 
 from kda.harness import hip_timer, rocm
 
-ATOMIC = "fe293ebe3a58f29a12e37272db28fb0d33f340b024f7f65fd6ab3fcd747a4674"
-ORDERED = "97e436f3968c511fc41b3aef7bc663df55c8ee6a8a4ba4d02db12fe78e93e2f4"
+ATOMIC = "356be9140169edeb6035261a49337fa46e695d18f946e5dbebfc1ee62def0d79"
+ORDERED = "c096dee11e77a7f12ab7dda568898658a5f98a0495a0d69de3b31c7ab327c151"
 
 
 def _load(name, path):
@@ -77,8 +77,8 @@ def _slot_sum(graph, out, weights):
     return acc.bfloat16()
 
 
-def _case(functions, modules, device, n, index):
-    seed = 123401 + index * 128 + n
+def _case(functions, modules, device, n, index, seed_base, replays):
+    seed = seed_base + index * 128 + n
     balanced = (cases.SIZES.index(n) + index) % 2 == 0
     args, natural = cases.inputs(oracle, n, seed, device, balanced=balanced)
     x, _, _, ids, weights, _, _ = args
@@ -102,7 +102,7 @@ def _case(functions, modules, device, n, index):
     }
     drift = []
     denominator = torch.linalg.vector_norm(expected.float())
-    for _ in range(16):
+    for _ in range(replays):
         graphs["ordered"].replay()
         graphs["atomic"].replay()
         _same(outputs["ordered"], expected)
@@ -177,8 +177,12 @@ def main():
     parser.add_argument("atomic", type=Path)
     parser.add_argument("ordered", type=Path)
     parser.add_argument("--index", type=int, default=0, choices=range(8))
+    parser.add_argument("--seed-base", type=int, default=123401)
+    parser.add_argument("--replays", type=int, default=16)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.replays < 1:
+        parser.error("--replays must be positive")
     if not rocm.enabled(torch) or torch.cuda.device_count() != 1:
         parser.error("select one allocated MI355X with ROCR_VISIBLE_DEVICES")
     props = torch.cuda.get_device_properties(0)
@@ -197,7 +201,9 @@ def main():
     results = []
     for n in cases.SIZES:
         with torch.cuda.stream(torch.cuda.Stream(device=device)):
-            row = _case(functions, modules, device, n, args.index)
+            row = _case(
+                functions, modules, device, n, args.index, args.seed_base, args.replays
+            )
             results.append(row)
         torch.cuda.synchronize()
         print(row["tokens"], row["median_us"], flush=True)

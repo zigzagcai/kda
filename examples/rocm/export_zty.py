@@ -142,6 +142,16 @@ def _bm16(blobs: dict[str, bytes], mode: str) -> None:
     original = blobs[BM16_MODULE].decode()
     prefix = "def run_kimi_fp4_mxfp4_moe_small_bm16_"
     source = original[: original.index(prefix + "flydsl_gemm1_aiter_gemm2(")]
+    # All four waves read the A tile. The epilogue overwrites the same
+    # allocation with the accumulator tile, even on the original atomic path.
+    last_read = "            acc = compute_kt(acc, 1, 1, b1, a_scale1, b_scale1)"
+    if source.count(last_read) != 1 or source.count("BM16_ATOMIC_NT_v11") != 1:
+        raise ValueError("unexpected zty BM16 GEMM2 LDS reuse")
+    source = source.replace(
+        last_read,
+        last_read
+        + "\n            # KDA: finish reading A before reusing LDS.\n            gpu.barrier()",
+    ).replace("BM16_ATOMIC_NT_v11", "BM16_ATOMIC_NT_v11_sync")
     if mode == "atomic":
         source += _section(
             original, prefix + "all_flydsl(", prefix + "flydsl_sort_aiter_gemm("
@@ -160,7 +170,7 @@ def _bm16(blobs: dict[str, bytes], mode: str) -> None:
             "    if w2.element_size()",
         )
         for old, new in (
-            ("BM16_ATOMIC_NT_v11", "BM16_KDA_SLOTS_v11"),
+            ("BM16_ATOMIC_NT_v11_sync", "BM16_KDA_SLOTS_v11_sync"),
             ("    out_nbytes = 128 * MODEL_DIM * 2\n", ""),
             (
                 "token_id * arith.constant(MODEL_DIM, type=i32)",
@@ -316,7 +326,7 @@ def main(argv=None):
     optimization.add_argument(
         "--bm16",
         choices=("ordered", "atomic"),
-        help="small MoE at 4..128 tokens, ordered for scoring or original atomic for diagnostics",
+        help="small MoE at 4..128 tokens, ordered for scoring or synchronized atomic for diagnostics",
     )
     args = parser.parse_args(argv)
     task_name = "kimi_bm16" if args.bm16 else "kimi_moe"

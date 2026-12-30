@@ -45,6 +45,7 @@ def compile_kimi_mxfp4_gemm2_atomic_bm16():
     name = "BM16_ATOMIC_NT_v11"
     def gemm2_atomic():
         if True:
+            acc = compute_kt(acc, 1, 1, b1, a_scale1, b_scale1)
             if True:
                 if True:
                     if True:
@@ -91,6 +92,7 @@ def test_bm16_atomic_and_ordered_export(tmp_path, pinned):
     for directory in [ordered, reference, original]:
         assert (directory / "LICENSE").read_bytes() == pinned["LICENSE"]
         assert "aiter" not in (directory / MODULE).read_text()
+        assert "gpu.barrier()" in (directory / MODULE).read_text()
         assert "import aiter" not in (directory / "kimi_fp4_moe_16384.py").read_text()
         assert not (directory / EXPORT["MOE_MODULE"]).exists()
         for file in directory.rglob("*.py"):
