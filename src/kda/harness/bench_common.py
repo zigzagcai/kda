@@ -587,6 +587,7 @@ def _hip_environment(device: torch.device, props) -> dict:
         "l2_cache_size_bytes": getattr(props, "L2_cache_size", None),
         "torch_hip_version": torch.version.hip,
         "torch_version": str(torch.__version__),
+        "flydsl_tree_sha256": _module_tree_sha256("flydsl"),
         "triton_tree_sha256": _module_tree_sha256("triton"),
         "python_version": sys.version,
         "python_implementation": platform.python_implementation(),

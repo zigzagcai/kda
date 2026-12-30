@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Build context is the output of build_zty_flydsl.sh, never the whole checkout.
+ARG BASE_IMAGE=kda:rocm
+FROM ${BASE_IMAGE}
+ARG ROCM_VENV=/opt/kda/.venv
+COPY SHA256SUMS flydsl-*.whl /opt/flydsl-wheel/
+RUN cd /opt/flydsl-wheel && sha256sum -c SHA256SUMS \
+    && "$ROCM_VENV/bin/python" -m pip install --no-index --no-deps --force-reinstall ./flydsl-*.whl \
+    && "$ROCM_VENV/bin/python" -I -c 'from importlib.metadata import version; import torch, flydsl.compiler, flydsl.expr; assert torch.version.hip and version("flydsl") == "0.2.2+zty.c9e477e"' \
+    && rm ./flydsl-*.whl
+LABEL org.opencontainers.image.source="https://github.com/zigzagcai/zty_FlyDSL" \
+      org.opencontainers.image.revision="c9e477e59005a72915c7d3b779761ee6c25bb489"
+ENV KDA_GPU_BACKEND=rocm

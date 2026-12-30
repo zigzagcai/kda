@@ -393,7 +393,11 @@ def _confine(candidate: Path, scratch: Path) -> None:
     home.mkdir(exist_ok=True)
     tmp.mkdir(exist_ok=True)
     os.environ.update(
-        HOME=str(home), TMPDIR=str(tmp), XDG_CACHE_HOME=str(home / ".cache")
+        HOME=str(home),
+        TMPDIR=str(tmp),
+        XDG_CACHE_HOME=str(home / ".cache"),
+        FLYDSL_RUNTIME_CACHE_DIR=str(home / ".flydsl" / "cache"),
+        FLYDSL_DUMP_DIR=str(home / ".flydsl" / "debug"),
     )
     tempfile.tempdir = None
     # Landlock confines the calling thread and those it starts, not one already running.

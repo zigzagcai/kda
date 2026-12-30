@@ -36,6 +36,7 @@ ARTIFACT_SKIP_DIRS: frozenset[str] = frozenset(
         ".judge",
         ".nv",
         ".triton",
+        ".flydsl",
         ".tilelang",
         ".cupy",
         ".cache",

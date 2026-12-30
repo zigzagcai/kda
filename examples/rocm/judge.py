@@ -31,15 +31,23 @@ ROOT = Path(__file__).resolve().parent
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help="a new output directory")
-    parser.add_argument("--image", default="kda:rocm")
+    parser.add_argument("--image", help="override the task's runtime image")
+    parser.add_argument(
+        "--task", choices=("residual_pair", "kimi_mxfp4"), default="residual_pair"
+    )
+    parser.add_argument("--language", choices=("triton", "flydsl"))
     parser.add_argument(
         "--python",
         default=DEFAULT_CONTAINER_PYTHON,
         help="worker Python inside --image",
     )
-    parser.add_argument("--solution", type=Path, default=ROOT / "solution")
+    parser.add_argument("--solution", type=Path)
     parser.add_argument("--mode", choices=("cuda_graph", "eager"), default="cuda_graph")
     args = parser.parse_args()
+    if args.task == "kimi_mxfp4":
+        if not args.solution or args.language == "triton":
+            parser.error("kimi_mxfp4 needs a FlyDSL --solution (see export_zty.py)")
+        args.language = "flydsl"
     os.environ.setdefault("KDA_GPU_BACKEND", "rocm")
     if not rocm.enabled() or not rocm.visible_devices():
         parser.error("select an allocated ROCm GPU with ROCR_VISIBLE_DEVICES")
@@ -47,17 +55,18 @@ def main() -> int:
     out.mkdir(parents=True)
     # The benchmark owner fixes the mode before snapshotting the task. Never
     # take this setting from the candidate, its files or its environment.
-    task_dir = out / "task" / "residual_pair"
-    shutil.copytree(ROOT / "residual_pair", task_dir)
+    task_dir = out / "task" / args.task
+    shutil.copytree(ROOT / args.task, task_dir)
     (task_dir / "mode.txt").write_text(args.mode + "\n")
-    task = Task.load(task_dir, language="triton")
+    task = Task.load(task_dir, language=args.language or "triton")
+    sample = "flydsl_solution" if args.language == "flydsl" else "solution"
     archive = out / "submission.tar.gz"
-    pack_submission(args.solution, archive)
+    pack_submission(args.solution or ROOT / sample, archive)
     paths = extract_archive(archive, out / "extracted")
     if "solution/kernel.py" not in paths:
         parser.error("the solution directory must contain kernel.py")
-    spec = SubmissionSpec("residual_pair", task.spec, "solution/kernel.py")
-    executor = DockerExecutor(args.image, python=args.python)
+    spec = SubmissionSpec(task.name, task.spec, "solution/kernel.py")
+    executor = DockerExecutor(args.image or task.runtime_image, python=args.python)
     runner = JudgeRunner(executor, work_root=out / "work")
     try:
         report = AuthoritativeEvaluator(runner).evaluate(

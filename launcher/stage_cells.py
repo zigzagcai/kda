@@ -427,7 +427,9 @@ def main(argv: list[str]) -> int:
         )
     if args.language is None:
         args.language = "triton" if amd else LANGUAGE
-    if amd and args.language in ("cuda", "cute"):
+    if not amd and args.language == "flydsl":
+        parser.error("FlyDSL requires --gpu mi355x")
+    if amd and args.language in ("cuda", "cute", "tirx"):
         parser.error("MI355X requires a ROCm-compatible language such as triton")
     root = args.cells_root.resolve()
     refs = [*args.task_ids, *args.task]
@@ -485,7 +487,7 @@ def main(argv: list[str]) -> int:
             raise SystemExit(f"stage_cells: {root.joinpath(*parts)} already exists")
     try:
         skills = (
-            default_skills(args.gpu)
+            default_skills(args.gpu, args.language)
             if args.skills is None
             else parse_skills(args.skills)
         )

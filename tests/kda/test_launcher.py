@@ -744,8 +744,9 @@ def test_a_slurm_config_says_which_runtime_its_image_holds(stage_cells, tmp_path
 
 
 @pytest.mark.parametrize("backend", ["docker", "dedicated"])
+@pytest.mark.parametrize("language", [None, "flydsl"])
 def test_mi355x_stages_rocm_without_nvidia_instructions(
-    stage_cells, tmp_path, monkeypatch, backend
+    stage_cells, tmp_path, monkeypatch, backend, language
 ):
     root = tmp_path / "experiment"
     monkeypatch.setattr(
@@ -759,16 +760,38 @@ def test_mi355x_stages_rocm_without_nvidia_instructions(
     )
     task = ROOT / "examples/rocm/residual_pair"
     args = [str(root), "s1", str(task), "--gpu", "mi355x", "--backend", backend]
+    if language:
+        args.extend(["--language", language])
     assert stage_cells.main(args) == 0
     (cell,) = root.glob("*/*/*/s1")
     env = _env(cell)
     assert env["GPU"] == "3" and env["KDA_GPU_BACKEND"] == "rocm"
-    assert env["SKILLS"] == "gfx950-hardware"
-    assert env["IMAGE"] == "kda:rocm"
-    assert "Triton" in (cell / "TASK.md").read_text()
+    if language:
+        assert env["SKILLS"] == "gfx950-hardware,flydsl"
+        assert env["IMAGE"] == "kda:rocm-flydsl"
+        assert "@flyc.kernel" in (cell / "TASK.md").read_text()
+    else:
+        assert env["SKILLS"] == "gfx950-hardware"
+        assert env["IMAGE"] == "kda:rocm"
+        assert "Triton" in (cell / "TASK.md").read_text()
     agents = (cell / "repo/AGENTS.md").read_text()
     assert "AMD Instinct MI355X" in agents and "gfx950" in agents
     assert "rocprofv3" in agents and "nvidia-smi" not in agents and "ncu" not in agents
     assert "cupti" not in (cell / "repo/pyproject.toml").read_text()
     with pytest.raises(SystemExit):
         stage_cells.main([*args, "--gpus", "2"])
+
+
+def test_flydsl_requires_amd(stage_cells, tmp_path):
+    args = [
+        str(tmp_path / "experiment"),
+        "s1",
+        str(ROOT / "examples/rocm/residual_pair"),
+        "--gpu",
+        "h100",
+        "--language",
+        "flydsl",
+    ]
+    with pytest.raises(SystemExit) as exc:
+        stage_cells.main(args)
+    assert exc.value.code == 2

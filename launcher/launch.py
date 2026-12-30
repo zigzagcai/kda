@@ -42,6 +42,7 @@ HARNESSING = "hmz.runtime.flowing.harnessing"
 CACHES = (
     "/workspace/.cache",
     "/workspace/.triton",
+    "/workspace/.flydsl",
     "/workspace/.tilelang",
     "/workspace/.nv",
 )

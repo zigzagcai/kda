@@ -1,6 +1,6 @@
 ---
 name: gfx950-hardware
-description: Design and measure Triton kernels on AMD Instinct MI355X (CDNA 4, gfx950) using PyTorch on ROCm.
+description: Design and measure ROCm kernels on AMD Instinct MI355X (CDNA 4, gfx950) using PyTorch on ROCm.
 ---
 
 # AMD Instinct MI355X

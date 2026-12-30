@@ -1,11 +1,12 @@
 schema_version = 1
 name = "residual_pair"
 pack = "rocm"
-languages = ["triton"]
+languages = ["triton", "flydsl"]
 gpu_count = 1
 
 [runtime]
 default = "kda:rocm"
+flydsl = "kda:rocm-flydsl"
 agent_image = "kda:rocm-agent"
 
 [eval]

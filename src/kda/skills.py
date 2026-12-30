@@ -32,7 +32,8 @@ GPU_TARGETS = {
 
 # Keys are directory names under skills/. Values go into the cell's AGENTS.md.
 SKILLS = {
-    "gfx950-hardware": "Design and measure ROCm Triton kernels on AMD Instinct MI355X.",
+    "gfx950-hardware": "Design and measure ROCm kernels on AMD Instinct MI355X.",
+    "flydsl": "Write, compile and validate FlyDSL kernels on gfx950, including Kimi MXFP4 MoE.",
     "sm90-hardware": "Check Hopper limits, warpgroup synchronization and instruction behavior.",
     "sm100-hardware": "Check Blackwell limits, memory layouts and synchronization contracts.",
     "kernel-profiling": (
@@ -48,9 +49,10 @@ _IGNORE = shutil.ignore_patterns(
 )
 
 
-def default_skills(gpu: str) -> tuple[str, ...]:
+def default_skills(gpu: str, language: str | None = None) -> tuple[str, ...]:
     if gpu == "mi355x":
-        return (GPU_TARGETS[gpu].hardware_skill,)
+        hardware = (GPU_TARGETS[gpu].hardware_skill,)
+        return (*hardware, "flydsl") if language == "flydsl" else hardware
     return GPU_TARGETS[gpu].hardware_skill, "kernel-profiling"
 
 

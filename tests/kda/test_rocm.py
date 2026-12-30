@@ -359,3 +359,50 @@ def test_native_worker_keeps_the_grant_and_refuses_clock_control(
             await executor.aclose()
 
     asyncio.run(run())
+
+
+def test_flydsl_tasks_are_opt_in():
+    from kda.tasks import get_language
+
+    rocm_tasks = ROOT / "examples/rocm"
+    residual = Task.load(rocm_tasks / "residual_pair", language="flydsl")
+    assert residual.runtime_image == "kda:rocm-flydsl"
+    assert "HIP stream" in get_language("flydsl").language_rule
+    scatter = Task.load(rocm_tasks / "kimi_mxfp4", language="flydsl")
+    assert scatter.spec.languages == ("flydsl",)
+    assert scatter.agent_image == "kda:rocm-flydsl-agent"
+    with pytest.raises(ValueError, match="flydsl"):
+        Task.load("moe", language="flydsl")
+
+
+def test_zty_export_binds_the_commit_and_skips_benchmark_scripts(tmp_path, monkeypatch):
+    import runpy
+    import subprocess
+
+    from kda.judge.evaluator import extract_archive
+    from kda.judge.packaging import pack_submission
+
+    script = runpy.run_path(str(ROOT / "examples/rocm/export_zty.py"))
+    calls = []
+
+    def read(cmd):
+        assert cmd[:5] == ["git", "-C", str(tmp_path), "cat-file", "blob"]
+        sha, name = cmd[5].split(":")
+        assert sha == script["REVISION"]
+        calls.append(name)
+        return f"# {name}\n".encode()
+
+    monkeypatch.setattr(subprocess, "check_output", read)
+    solution = tmp_path / "prepared"
+    script["export"](tmp_path, solution)
+    assert "kimi_fp4_moe_16384_opt_simplify.py" in calls
+    assert set(calls) == set(script["SOURCES"])
+    assert not any("bench" in path or "gpu_select" in path for path in calls)
+    assert script["REVISION"] in (solution / "kernel.py").read_text()
+    archive = tmp_path / "solution.tar.gz"
+    pack_submission(solution, archive)
+    paths = extract_archive(archive, tmp_path / "extracted")
+    assert "solution/kernels/layout_utils.py" in paths
+    assert "solution/kernel.py" in paths
+    with pytest.raises(FileExistsError):
+        script["export"](tmp_path, solution)

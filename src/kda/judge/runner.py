@@ -55,7 +55,7 @@ from kda.tasks.spec import TaskSpec, build_eval_argv
 from .evaluator import RawResult, SubmissionSpec
 from .snapshot import task_snapshot
 
-_HOME_CACHES = (".nv", ".triton", ".tilelang", ".cache")
+_HOME_CACHES = (".nv", ".triton", ".flydsl", ".tilelang", ".cache")
 _DRIFT_NOTE = "baseline A/B/A drift exceeded"
 _DRIFT_ATTEMPTS = 3
 _GPU_WAIT_TIMEOUT_S = 20 * 60

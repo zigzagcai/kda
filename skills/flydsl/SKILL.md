@@ -1,0 +1,47 @@
+---
+name: flydsl
+description: Author and test FlyDSL device kernels and launchers for MI355X, including the zty_dev_moe Kimi MXFP4 layouts.
+---
+
+# FlyDSL on gfx950
+
+Read the task contract and the hardware skill first. Check the worker's
+distribution version with `importlib.metadata.version("flydsl")`. The
+`zigzagcai/zty_FlyDSL` branch `zty_dev_moe` at `c9e477e` uses FlyDSL
+0.2.2. Follow the installed API. Newer PyPI wheels can differ in their
+MLIR bindings and tensor layouts. Work offline inside the supplied job.
+
+## Device and host code
+
+- Use `import flydsl.compiler as flyc` and `import flydsl.expr as fx`.
+  A device function decorated with `@flyc.kernel` takes `fx.Tensor`
+  arguments. Use `fx.thread_idx.x`, `fx.block_idx.x` and typed expressions.
+  In `@flyc.jit`, call `device(...).launch(grid=(gx, 1, 1),
+  block=(threads, 1, 1), stream=stream)`. Pass the current
+  `torch.cuda.current_stream(x.device)` for an `fx.Stream` parameter.
+- Keep specializing factories, the device symbol, host launch signature
+  and cache keys stable when editing a profiled device body. Preserve
+  compile-time constants and operand order. Never cache input pointers
+  or results. If a named kernel changes, the profiler can lose the target.
+- Cover border tiles. For 128-bit copies, verify pointer alignment and
+  vector width for every row, including views. Preserve BF16 rounding
+  boundaries. Use wide offsets for tensors exceeding a 32-bit address
+  range. Check resource descriptor limits separately from index math.
+- Warm up all specializations before capture. Use private compiler caches.
+  Test on a non-default stream and replay the graph with fresh inputs.
+  Do not select another GPU, clear a shared cache, run external benchmark
+  scripts, or synchronize on the timed path.
+
+## Kimi MXFP4
+
+For the branch's fixed 16,384-token path, confirm H=7168, I=512,
+385 experts including a shared expert and 9 routes per token. Check the
+specific entry point. A plain shuffled weight and the gate/up interleaved
+MXFP4 layout are incompatible. Pair the (16,16) weight permutation with
+the corresponding E8M0 scale shuffle, 32 values per scale, and the correct
+gate/up flag for each projection. Verify token/expert sorting, padding,
+inverse indices and routing weights. Validate quantization separately from
+GEMM and scatter. An extra FP4 quantization of GEMM2 outputs changes the
+numerics. Report any such change against an independent reference and use
+only the stated task tolerances. A microbenchmark cannot establish model
+quality or throughput.

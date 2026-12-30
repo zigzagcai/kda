@@ -31,7 +31,9 @@ def test_discover_tasks_contains_strictly_the_eight_core_tasks() -> None:
         "mixed_mla_decode_h64_d512_k8128_k4512",
     }
     assert all(isinstance(task, TaskSpec) for task in catalog.all().values())
-    assert all(set(task.languages) == set(LANGUAGES) for task in catalog.all().values())
+    original = {"cute", "cuda", "triton", "tilelang", "tirx"}
+    assert set(LANGUAGES) == original | {"flydsl"}
+    assert all(set(task.languages) == original for task in catalog.all().values())
 
 
 def test_resolve_task_rejects_unknown_task() -> None:
@@ -147,7 +149,7 @@ def test_mla_tasks_name_the_cells_kernel_language(
         "sparse_mla_prefill_h64_d512",
         "mixed_mla_decode_h64_d512_k8128_k4512",
     ):
-        for language in LANGUAGES:
+        for language in resolve_task(name).languages:
             text = _render(monkeypatch, tmp_path, name, language)
             profile = Task.load(name, language=language).language
             assert f"({profile.title})" in text.splitlines()[0]

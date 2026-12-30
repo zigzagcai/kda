@@ -58,6 +58,18 @@ _TRITON = LanguageProfile(
     ),
 )
 
+_FLYDSL = LanguageProfile(
+    name="flydsl",
+    title="FlyDSL",
+    objective="FlyDSL on ROCm",
+    authoring_scope="Write your FlyDSL device code and Python launch code in this repository.",
+    language_rule=(
+        "- Write GPU computation in FlyDSL (`@flyc.kernel` with a `@flyc.jit` launcher).\n"
+        "  Launch on the current PyTorch HIP stream. Keep compilation, tuning and\n"
+        "  synchronization out of timed calls. Do not call the baseline or library kernels."
+    ),
+)
+
 _TILELANG = LanguageProfile(
     name="tilelang",
     title="TileLang",
@@ -107,7 +119,7 @@ Write the kernel in `solution/`.
 )
 
 LANGUAGES = MappingProxyType(
-    {lang.name: lang for lang in (_CUTE, _CUDA, _TRITON, _TILELANG, _TIRX)}
+    {lang.name: lang for lang in (_CUTE, _CUDA, _TRITON, _TILELANG, _TIRX, _FLYDSL)}
 )
 
 

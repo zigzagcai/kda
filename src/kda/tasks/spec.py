@@ -15,7 +15,7 @@ KDA_RUNTIME_IMAGE = "kda"
 
 SUPPORTED_SCHEMA_VERSION = 1
 VALID_RUNNERS = ("script", "trace")
-VALID_LANGUAGES = ("cute", "cuda", "triton", "tilelang", "tirx")
+VALID_LANGUAGES = ("cute", "cuda", "triton", "tilelang", "tirx", "flydsl")
 VALID_SCORING_MODES = ("size_policy", "hidden")
 BUILTIN_JUDGE_ONLY_PATTERNS = (
     "TASK.md",
