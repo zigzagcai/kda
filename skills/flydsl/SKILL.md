@@ -66,6 +66,17 @@ replay with changed routes. Preserve the GEMM1 workgroup barrier before
 reusing an LDS slot. Per-wave waits alone can leave other waves reading
 the previous tile.
 
+For the small-batch BM16 path (4, 8, 16, 32, 64 or 128 tokens), preserve
+the GEMM2 barrier between the last read of the A tile and the first store
+of accumulators to the same LDS. All four waves must reach it. Decode the
+slot from the high eight bits of a sorted ID and the token from the low
+24 bits. Skip padding. For the ordered task, round each weighted FP32
+projection to BF16, store it once at [token, slot, column], then sum slots
+0 through 8 in FP32 and cast once. Unordered BF16 atomics can differ
+between replays. Check concentrated routing, changing inputs and output
+ownership on every supported size. Start with a small, testable edit to
+one hot path before combining changes. Keep each submission self-contained.
+
 For Kimi-K3.1-Pro, identify the actual serving path from the trace.
 For example, the unmasked BF16 epilogue after the latent expert down
 projection reduces 16 preweighted rows of width 3584 in route order
