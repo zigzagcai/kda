@@ -15,9 +15,11 @@ their declared languages and dependencies.
 | [kimi_mxfp4](../examples/rocm/kimi_mxfp4) | Decode packed E2M1 values, scatter by inverse index and reduce nine weighted routes | Independent Triton implementation |
 | [kimi_moe](../examples/rocm/kimi_moe) | Run routing sort, quantization, two projections, gated SiLU and scatter/reduce | Synchronized FlyDSL implementation exported directly from the pinned commit |
 | [kimi_bm16](zty-bm16.md) | Run the small-batch BM16 path with inline quantization and deterministic route reduction | Synchronized FlyDSL with an ordered FP32 sum |
+| [zty_fp4_gemm](zty-fp4-gemm.md) | Multiply two dense MXFP4 matrices, four waves per 256 × 256 tile | Pinned four-wave implementation with static M/N and a corrected B1 wait |
 
-The last three tasks target [zigzagcai/zty_FlyDSL on zty_dev_moe](https://github.com/zigzagcai/zty_FlyDSL/tree/c9e477e59005a72915c7d3b779761ee6c25bb489).
-They use synthetic inputs with hidden size 7,168, intermediate size 512,
+The last four tasks target [zigzagcai/zty_FlyDSL on zty_dev_moe](https://github.com/zigzagcai/zty_FlyDSL/tree/c9e477e59005a72915c7d3b779761ee6c25bb489).
+The dense GEMM includes the branch's 8192³ and 16384³ shapes.
+The three MoE tasks use synthetic inputs with hidden size 7,168, intermediate size 512,
 385 experts including one shared expert and nine routes. The scatter and
 full MoE tasks use 16,384 tokens. BM16 handles 4, 8, 16, 32, 64 and 128
 tokens. Kimi-K3.1-Pro has different expert counts, routing
