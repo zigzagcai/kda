@@ -381,6 +381,61 @@ def test_flydsl_tasks_are_opt_in():
         Task.load("moe", language="flydsl")
 
 
+def test_reduction_reuses_code_with_fresh_pointers_and_streams(monkeypatch):
+    import runpy
+    import sys
+
+    called = []
+
+    def build(fn, *args):
+        called.append(("compile", *args))
+        return lambda *current: called.append(("launch", *current))
+
+    flyc = SimpleNamespace(
+        compile=build, kernel=lambda **kw: lambda f: f, jit=lambda f: f
+    )
+    fx = SimpleNamespace(Tensor=object, Int32=int, Stream=object)
+    streams = iter([1, 2, 3])
+    torch = SimpleNamespace(
+        bfloat16="bf16", cuda=SimpleNamespace(current_stream=lambda _: next(streams))
+    )
+    monkeypatch.setitem(sys.modules, "flydsl", SimpleNamespace(compiler=flyc, expr=fx))
+    monkeypatch.setitem(sys.modules, "flydsl.compiler", flyc)
+    monkeypatch.setitem(sys.modules, "flydsl.expr", fx)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    op = runpy.run_path(str(ROOT / "examples/rocm/kimi_k31_solution/kernel.py"))["run"]
+
+    def tensor(ptr, shape):
+        return SimpleNamespace(
+            is_cuda=True,
+            device=0,
+            shape=shape,
+            ndim=len(shape),
+            dtype="bf16",
+            data_ptr=lambda: ptr,
+            is_contiguous=lambda: True,
+            untyped_storage=lambda: SimpleNamespace(data_ptr=lambda: ptr),
+            view=lambda _: ptr,
+        )
+
+    x = tensor(16, (1, 16, 3584))
+    for invalid in (
+        tensor(16, (1, 3584)),
+        tensor(34, (1, 3584)),
+        tensor(32, (2, 3584)),
+    ):
+        with pytest.raises(ValueError, match="separate"):
+            op(x, out=invalid)
+    for i, n in enumerate((1, 1, 2)):
+        out = tensor(32 + 32 * i, (n, 3584))
+        assert op(tensor(16 + 32 * i, (n, 16, 3584)), out=out) is out
+    assert called == [
+        ("compile", 16, 32, 1, 1),
+        ("launch", 48, 64, 1, 2),
+        ("compile", 80, 96, 2, 3),
+    ]
+
+
 def test_zty_export_binds_the_commit_and_skips_benchmark_scripts(tmp_path, monkeypatch):
     import runpy
     import subprocess

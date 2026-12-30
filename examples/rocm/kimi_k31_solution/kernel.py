@@ -3,6 +3,8 @@
 
 """Kimi-K3.1-Pro routed expert reduction on gfx950."""
 
+import threading
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
@@ -36,18 +38,42 @@ def launch_reduce_routes(x: fx.Tensor, out: fx.Tensor, n: fx.Int32, stream: fx.S
     reduce_routes(x, out).launch(grid=(n * 7, 1, 1), block=(64, 1, 1), stream=stream)
 
 
-def run(x):
+_local = threading.local()
+
+
+def run(x, *, out=None):
+    """Sum preweighted routes. A caller may provide a separate output buffer."""
     if (
         not x.is_cuda
         or x.dtype != torch.bfloat16
+        or x.ndim != 3
         or x.shape[1:] != (16, 3584)
         or not 1 <= x.shape[0] <= 16384
         or not x.is_contiguous()
         or x.data_ptr() % 16
     ):
         raise ValueError("expected aligned contiguous BF16 [1..16384, 16, 3584]")
-    y = x.new_empty((x.shape[0], 3584))
-    launch_reduce_routes(
-        x.view(-1), y.view(-1), x.shape[0], torch.cuda.current_stream(x.device)
-    )
-    return y
+    n = x.shape[0]
+    if out is None:
+        out = x.new_empty((n, 3584))
+    elif (
+        out.shape != (n, 3584)
+        or out.dtype != x.dtype
+        or out.device != x.device
+        or not out.is_contiguous()
+        or out.data_ptr() % 16
+        or out.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()
+    ):
+        raise ValueError("expected separate aligned contiguous BF16 [tokens, 3584]")
+
+    # Both supported versions launch once when compiling with real tensors.
+    # Reuse only the last specialization on this thread. The new arguments
+    # carry the live buffers and the current stream on every call.
+    key = (x.device, n)
+    args = (x.view(-1), out.view(-1), n, torch.cuda.current_stream(x.device))
+    if getattr(_local, "key", None) != key:
+        _local.dispatch = flyc.compile(launch_reduce_routes, *args)
+        _local.key = key
+    else:
+        _local.dispatch(*args)
+    return out

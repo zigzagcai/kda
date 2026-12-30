@@ -35,6 +35,13 @@ MLIR bindings and tensor layouts. Work offline inside the supplied job.
   Test on a non-default stream and replay the graph with fresh inputs.
   Do not select another GPU, clear a shared cache, run external benchmark
   scripts, or synchronize on the timed path.
+- Measure eager dispatch as well as graph replay. On 0.2.2 and 0.6.0
+  `flyc.compile(jit, *live_args)` executes the first call and returns a
+  fast callable. Do not immediately invoke that handle a second time.
+  Cache it per thread and specialization, including the device, dtype,
+  shape, layout, alignment and constexpr values that may vary. Pass new
+  buffers and the current stream positionally on every reuse. Calls with
+  placeholders or `compile_only=True` have different launch semantics.
 
 ## Kimi MXFP4
 

@@ -58,12 +58,46 @@ def aiter_impl():
     return reduce
 
 
+def check_out(op, x, saved, expected):
+    # Exercise the cached callable on a different stream with new addresses.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        fresh = x.clone()
+        out = x.new_empty((x.shape[0], 3584))
+        if op(fresh, out=out) is not out:
+            raise ValueError("the supplied output was not returned")
+        verify("flydsl out", fresh, saved, out, expected)
+        for invalid in (fresh.view(-1, 3584)[: len(x)], out[:, :-1]):
+            try:
+                op(fresh, out=invalid)
+            except ValueError:
+                continue
+            raise ValueError("unsafe output accepted")
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+def eager_ms(op, x):
+    # Include host starvation between enqueues. Graph timing alone can hide
+    # repeated JIT specialization and slow Python dispatch.
+    begin = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    op(x)
+    begin.record()
+    for _ in range(12):
+        op(x)
+    end.record()
+    end.synchronize()
+    return begin.elapsed_time(end) / 12
+
+
 def check(ops, tokens, rotation):
     x = torch.randn(tokens, 16, 3584, dtype=torch.bfloat16, device="cuda:0")
     saved = x.clone()
     expected = reference(x)
     for name, op in ops.items():
         verify(name, x, saved, op(x), expected)
+    check_out(ops["flydsl"], x, saved, expected)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
@@ -84,14 +118,16 @@ def check(ops, tokens, rotation):
         for name, output in outputs.items():
             verify(name, x, saved, output, expected)
 
-    row = {"tokens": tokens, "bitwise_checks": 3 * len(ops)}
+    row = {"tokens": tokens, "bitwise_checks": 3 * len(ops) + 1}
     if tokens in (2048, 8192, 16384):
         x.normal_()
         samples = {k: [] for k in ops}
+        eager = {k: [] for k in ops}
         names = tuple(ops)
         for turn in range(5):
             for pos in range(len(names)):
                 key = names[(pos + turn + rotation) % len(names)]
+                eager[key].append(eager_ms(ops[key], x))
                 samples[key].extend(
                     hip_timer.time_reference(
                         torch,
@@ -105,6 +141,8 @@ def check(ops, tokens, rotation):
                     )
                 )
         row.update(
+            eager_samples_ms=eager,
+            eager_median_us={k: statistics.median(v) * 1000 for k, v in eager.items()},
             samples_ms=samples,
             median_us={k: statistics.median(v) * 1000 for k, v in samples.items()},
         )
