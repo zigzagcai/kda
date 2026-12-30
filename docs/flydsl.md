@@ -11,6 +11,7 @@ their declared languages and dependencies.
 | --- | --- | --- |
 | [residual_pair](../examples/rocm/residual_pair) | Fuse two BF16 additions with intermediate rounding | PyTorch |
 | [kimi_k31_reduce](../examples/rocm/kimi_k31_reduce) | Accumulate 16 preweighted BF16 expert outputs of width 3584 in FP32 | Independent Triton implementation |
+| [kimi_k31_moe](../examples/rocm/kimi_k31_moe) | Sort routes, run two A16W4 expert projections and reduce the slots on a Kimi-K3.1-Pro TP8 shard | Serving AITER fused MoE with FlyDSL 0.6.0 |
 | [kimi_mxfp4](../examples/rocm/kimi_mxfp4) | Decode packed E2M1 values, scatter by inverse index and reduce nine weighted routes | Independent Triton implementation |
 | [kimi_moe](../examples/rocm/kimi_moe) | Run routing sort, quantization, two projections, gated SiLU and scatter/reduce | Synchronized FlyDSL implementation exported directly from the pinned commit |
 
@@ -26,7 +27,9 @@ in a TP8 DCP8 prefill trace of [Kimi-K3.1-Pro](https://huggingface.co/moonshotai
 The routed dimension is 3584 and 16 of 896 experts are selected per token.
 The input to this epilogue already incorporates the route weights. Its
 two shared experts run on another path. The test recreates the observed
-shapes with synthetic data.
+shapes with synthetic data. The [expert shard](#judge-the-kimi-k31-pro-expert-shard)
+adds the sort and both projections using the serving ABI. Keep the pinned
+zty compiler in its own image.
 
 ## Build the pinned worker
 
@@ -123,9 +126,12 @@ export DEMO="$KDA/examples/rocm"
   --zty-checkout "$ZTY" --solution "$WORK/moe"
 
 "$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/tuned" --tuned
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/xcd" --xcd
 for mode in cuda_graph eager; do
   "$PY" "$DEMO/judge.py" "$WORK/tuned-$mode" --task kimi_moe \
     --mode "$mode" --zty-checkout "$ZTY" --solution "$WORK/tuned"
+  "$PY" "$DEMO/judge.py" "$WORK/xcd-$mode" --task kimi_moe \
+    --mode "$mode" --zty-checkout "$ZTY" --solution "$WORK/xcd"
 done
 ```
 
@@ -149,6 +155,12 @@ compare the two exported `kimi_fp4_moe_16384_opt_simplify.py` files
 in `$WORK/moe` and `$WORK/tuned`. To repeat the check below, mount
 `$WORK/tuned` as the solution.
 
+`--xcd` replays the [five edits](../examples/rocm/zty_xcd_edits.json) from
+the ATOM kernel agent on the synchronized baseline. It checks every edit
+target and the SHA-256 of the resulting module before writing any files.
+Choose either `--tuned` or `--xcd`. The latter already includes the GEMM2
+retile. Neither option changes the judge's baseline.
+
 The [exporter](../examples/rocm/export_zty.py) reads a fixed list of Git
 blobs, including the original license. It extracts the five constants and
 the execution helper required from the sibling mixed AITER implementation.
@@ -163,7 +175,7 @@ The source checkout stays unchanged.
 
 Use `--atom-reference` to export a reference package from the same pinned
 Git objects as the native judge. This option selects full MoE. It can be
-used with `--tuned` or with your own subsequent edits to the solution.
+used with `--tuned`, `--xcd` or your own subsequent edits to the solution.
 Choose two new, disjoint directories. Only the reference uses rewritten
 package-relative imports. This keeps helpers separate when both copies run
 in one Python process. The candidate has the same digest as a regular KDA
@@ -194,6 +206,22 @@ also uses flat contiguous views of the same E8M0 layout. The native KDA
 judge above adds the separate PyTorch comparison. Both workflows check all
 BF16 outputs against the synchronized baseline.
 
+To let ATOM design edits to the full package, export a fresh initial
+copy without tuning flags. The following command starts a model session
+and requires the configured ATOM model service. Append
+`--review-edits "$DEMO/zty_xcd_edits.json"` to skip design and independently
+score, review and retest the saved candidate. No previous score is reused.
+
+```bash
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/initial" \
+  --atom-reference "$WORK/cases"
+python3 -m atom.lowering kernel atom/lowering/kda/examples/zty_moe/request.json \
+  --out "$WORK/design" --kda "$KDA" --kda-python "$PY" --language flydsl \
+  --cases "$WORK/cases" --initial-solution "$WORK/initial" \
+  --image "$FLY_IMAGE" --budget 12
+python3 -m atom.lowering recipe audit_kernel --standalone "$WORK"/design/*
+```
+
 ## Check all rows and graph input changes
 
 Run the [integration probe](../examples/rocm/bench_zty_moe.py) only on a
@@ -217,6 +245,69 @@ docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
   --entrypoint /opt/kda/.venv/bin/python kda:rocm-flydsl \
   /demo/bench_zty_moe.py /solution --seed 91002 --balanced --out /out/check.json
 ```
+
+The [XCD probe](../examples/rocm/bench_zty_xcd.py) checks both trusted
+exports in one process. It verifies distinct JIT keys for each modified
+kernel, compares outputs bitwise, and checks all rows with the same
+PyTorch oracle. It also replays the captured graph on the smallest and
+largest possible padded expert populations for these routes. It rejects a
+different package digest. Use the isolated judge for other submissions.
+Run each index from 0 through 7 on a separately allocated device with a
+fresh output and cache directory to reproduce the eight-card results.
+
+```bash
+index=0
+mkdir "$WORK/check-$index"
+docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
+  --device /dev/kfd --device "$render" --user "$(id -u):$(id -g)" \
+  --group-add "$(stat -c %g "$render")" --group-add "$(stat -c %g /dev/kfd)" \
+  -e ROCR_VISIBLE_DEVICES -e KDA_GPU_BACKEND -e HOME=/out -e PYTHONPATH=/kda/src \
+  -e FLYDSL_RUNTIME_CACHE_DIR=/out/flycache -e PYTHONDONTWRITEBYTECODE=1 \
+  -v "$KDA/src:/kda/src:ro" -v "$DEMO:/demo:ro" \
+  -v "$WORK/moe:/baseline:ro" -v "$WORK/xcd:/solution:ro" \
+  -v "$WORK/check-$index:/out" --workdir /out \
+  --entrypoint /opt/kda/.venv/bin/python kda:rocm-flydsl \
+  /demo/bench_zty_xcd.py /baseline /solution --index "$index" --out /out/report.json
+```
+
+## Judge the Kimi-K3.1-Pro expert shard
+
+Use a **separate serving image** for this task. The tested combination
+is `rocm/atom-dev:nightly_202612281448`, AITER
+`6f76d6716f5d2cd5a73bcf2debcf2218f3995557` and FlyDSL 0.6.0. The
+[task contract](../examples/rocm/kimi_k31_moe/TASK.md) covers 8192 tokens
+with skewed routing and 16384 tokens with uniform routing, 896 routed
+experts, 16 choices per token, latent width 3584 and local intermediate
+width 384. Its A16W4 weights are shuffled MXFP4 and the down projection
+uses 16 padded E8M0 scale columns. The inputs are synthetic.
+
+From the [ATOM checkout](https://github.com/carlushuang/ATOM-dev/tree/zhcai_atom_lowering_dev1230/atom/lowering/kda),
+export the three Python files used by the isolated trial. The default uses
+the measured GEMM1 wave hint. Add `--unhinted` for an initial solution
+without that hint. The exporter runs on the CPU. The judge needs an
+allocated GPU and Docker. Keep the absolute paths and backend settings
+from the single-card example above.
+
+```bash
+export SERVING_IMAGE=rocm/atom-dev:nightly_202612281448
+python3 atom/lowering/kda/examples/kimi_moe/bench_shard.py export \
+  --kda "$KDA" --out "$WORK/k31-shard"
+for mode in cuda_graph eager; do
+  "$PY" "$DEMO/judge.py" "$WORK/k31-shard-$mode" --task kimi_k31_moe \
+    --solution "$WORK/k31-shard" --mode "$mode" \
+    --image "$SERVING_IMAGE" --python /opt/venv/bin/python
+done
+```
+
+The judge reconstructs the FP4 views in each process and compares
+the full BF16 output at zero tolerance. It disables unrelated AITER
+warm-up jobs. The candidate builds extensions in a private JIT cache.
+With an editable AITER install the worker reads its declared build
+resources and exposes the `csrc` namespace inside Landlock. It cannot
+list the parent checkout through this grant. The experiment excludes
+the two shared experts, attention, collective communication and serving.
+See the [real checkpoint measurements](https://github.com/carlushuang/ATOM-dev/blob/zhcai_atom_lowering_dev1230/atom/lowering/kda/KIMI_K31.md)
+for those costs.
 
 ## Check the Kimi-K3.1-Pro reduction against AITER
 
@@ -372,6 +463,64 @@ passed bitwise checks and offline verification.
 | KDA evaluation in ATOM | 1.087× | 1.099× |
 | Independent ATOM rerun | 1.078× | 1.094× |
 
+### Full zty_dev_moe candidate from the ATOM kernel agent
+
+The agent started from eight synchronized, untuned Python files. In
+GEMM1 it grouped the four N tiles of each M block into contiguous tile
+ranges per XCD. The 1534 × 4 launch supplies 767 slots to each of eight
+XCDs. Both the per-XCD slot index and the logical tile index are guarded.
+The candidate also retiled GEMM2 and limited zero stores in the scale
+sort to unused chunks. It preserved the LDS barrier.
+
+The initial design session hit its output limit after submitting the
+candidate. A new ATOM session replayed its edits, scored them again,
+obtained independent model approval and verified the fresh container
+rerun. The rerun measured 1.122× for original routing and 1.134× for
+normalized routing. The native KDA judge then measured the identical
+submission in milliseconds on one MI355X with FlyDSL `0.2.2+zty.c9e477e`.
+All four comparisons passed at zero tolerance.
+
+| HIP timing | Routing | Synchronized baseline | `--xcd` | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| Graph | Original | 1.9218 | 1.7229 | 1.115× |
+| Graph | Normalized | 1.9290 | 1.7180 | 1.123× |
+| Eager | Original | 1.9270 | 1.7033 | 1.131× |
+| Eager | Normalized | 1.9193 | 1.6804 | 1.142× |
+
+On eight MI355X GPUs the XCD probe used seeds 95401–95416, one per
+device and routing distribution. Each side ran eight alternating trials
+of 21 HIP event samples. The median of the 16 per-case ratios was
+**1.132× in graph mode** (range 1.108–1.146×) and **1.139× in eager
+mode** (1.119–1.153×). The probe checked distinct JIT cache keys for all
+three modified kernels. All 512 repeated replays, 16 changed-input
+replays, 128 replays at 1152 and 1533 sorted blocks, and 32 restorations
+matched the synchronized FlyDSL implementation bitwise. The 64 full
+PyTorch comparisons covered 1,048,576 rows. The minimum cosine similarity
+was 0.99999953 and maximum relative L2 error was 0.000968 or less.
+These are measurements of one fixed MoE pipeline with synthetic inputs.
+
+### Kimi-K3.1-Pro A16W4 routed shard
+
+One MI355X ran the native KDA judge and the ATOM adapter on a single
+three-file submission, without loading model weights. The first
+projection sets `waves_per_eu=3`. AITER provides the sort, both
+projections and SiTUv2. The custom FlyDSL reduction reads the 16
+preweighted BF16 slots in order and accumulates in FP32. The native
+results below are in milliseconds. Both workloads passed at zero tolerance.
+
+| HIP timing | Tokens | AITER | Candidate | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Graph | 8192 | 1.6017 | 1.5156 | 1.057× |
+| Graph | 16384 | 3.1199 | 2.9819 | 1.046× |
+| Eager | 8192 | 1.5714 | 1.4676 | 1.071× |
+| Eager | 16384 | 3.0698 | 2.8999 | 1.059× |
+
+The ATOM adapter independently measured 1.065× and 1.051× for 8192
+and 16384 tokens, then 1.063× and 1.046× in its fresh container.
+Its complete BF16 outputs were bitwise identical to the AITER reference.
+The same code was also exercised through the
+[checkpoint experiments](https://github.com/carlushuang/ATOM-dev/blob/zhcai_atom_lowering_dev1230/atom/lowering/kda/KIMI_K31.md).
+
 ### Kimi-K3.1-Pro reduction
 
 The separate Kimi-K3.1-Pro reduction passed the standard judge in both
@@ -470,5 +619,24 @@ The native KDA benchmark snapshots at `0872c4f` were
 for graph and
 `f9b698fc9eed3e0b32d6892934b1d235d71ea2b3f697b9f0c868f4b1ca51f396`
 for eager.
+For `--xcd`, the implementation SHA-256 was
+`c6a71df67bbc5fdf16225791d8d3b6ec4c34e9ccf76f8300ed488867d2ac3a15`.
+The ATOM and native KDA submission digest was
+`18530663c6da159f1e1ddac403f0155476653a7635ad949395a77e2b16335549`.
+The native KDA benchmark snapshots at `acb6b0c` were
+`e01c93f1cf065c893f54e6c6a4b2f7e02e5184badfdcdfc7955282f0242fe1e1`
+for graph and
+`7efe6e4b1ccdb816f67d33fa284a3dd94dcdf6704f2768ee1bb3c0078fc5a282`
+for eager.
+
+For `kimi_k31_moe` the submission digest was
+`0a81a365d944da6a5611649582660d48be47ce2353d9f4bb7981cdc1fecd503c`.
+The native KDA benchmark snapshots at `7ac0e59` were
+`9ae933a742784b358c905815d69055fcdbf81644cc4d6904b04887bed9d59ebb`
+for graph and
+`1bcd996341ef419be100ee4763e31183d5603e36eee0dad94b4e9ed27d66386e`
+for eager. The serving image ID was
+`sha256:aa02cf26f779e090113207a25da87dfa6c1092503b110fec32414f585533a1be`.
+
 Include the compiler and image, benchmark snapshot and submission hashes
 when sharing new measurements.
