@@ -1,0 +1,27 @@
+[
+  {
+    "path": "kimi_fp4_moe_16384_opt_simplify.py",
+    "old": "        tx = gpu.thread_id(\"x\")\n        by = gpu.block_id(\"x\")\n        bx = gpu.block_id(\"y\")\n        bx_m = bx * arith.constant(tile_m, index=True)\n        bx_m_i32 = arith.index_cast(i32, bx_m)\n\n        num_valid_i32 = _global_load_i32(numids_ptr, 0)\n        num_valid_i32 = rocdl.ReadfirstlaneOp(i32, num_valid_i32).res\n        blk_valid = arith.cmpi(CmpIPredicate.ult, bx_m_i32, num_valid_i32)\n",
+    "new": "        tx = gpu.thread_id(\"x\")\n        hw_n = gpu.block_id(\"x\")\n        hw_m = gpu.block_id(\"y\")\n        num_valid_i32 = _global_load_i32(numids_ptr, 0)\n        num_valid_i32 = ArithValue(rocdl.ReadfirstlaneOp(i32, num_valid_i32).res)\n        # XCD-aware remap: workgroups are dispatched round-robin over 8 XCDs.\n        # Give each XCD a contiguous range of valid (m, n) tiles so the four\n        # N tiles of an M block and neighbouring M blocks of an expert share L2.\n        lin_i32 = arith.index_cast(i32, hw_m * arith.constant(num_n_blocks, index=True) + hw_n)\n        xcd_i32 = lin_i32 & arith.constant(7, type=i32)\n        slot_i32 = lin_i32 >> arith.constant(3, type=i32)\n        valid_tiles_i32 = (num_valid_i32 >> arith.constant(7, type=i32)) * arith.constant(num_n_blocks, type=i32)\n        per_xcd_i32 = (valid_tiles_i32 + arith.constant(7, type=i32)) >> arith.constant(3, type=i32)\n        tile_i32 = xcd_i32 * per_xcd_i32 + slot_i32\n        slot_ok = arith.cmpi(CmpIPredicate.ult, slot_i32, per_xcd_i32)\n        tile_ok = arith.cmpi(CmpIPredicate.ult, tile_i32, valid_tiles_i32)\n        blk_valid = arith.andi(slot_ok, tile_ok)\n        tile_safe_i32 = arith.select(blk_valid, tile_i32, arith.constant(0, type=i32))\n        bx = arith.index_cast(ir.IndexType.get(), tile_safe_i32 >> arith.constant(2, type=i32))\n        by = arith.index_cast(ir.IndexType.get(), tile_safe_i32 & arith.constant(3, type=i32))\n        bx_m = bx * arith.constant(tile_m, index=True)\n        bx_m_i32 = arith.index_cast(i32, bx_m)\n"
+  },
+  {
+    "path": "kimi_fp4_moe_16384_opt_simplify.py",
+    "old": "    tile_n = 256\n    tile_k = 256\n    total_threads = 256\n    max_sorted = mxfp4_max_sorted_16384()\n    num_m_blocks = max_sorted // tile_m\n    num_n_blocks = MODEL_DIM // tile_n\n    persistent_ctas = 256",
+    "new": "    tile_n = 128\n    tile_k = 256\n    total_threads = 256\n    max_sorted = mxfp4_max_sorted_16384()\n    num_m_blocks = max_sorted // tile_m\n    num_n_blocks = MODEL_DIM // tile_n\n    persistent_ctas = 512"
+  },
+  {
+    "path": "kimi_fp4_moe_16384_opt_simplify.py",
+    "old": "                    cshuffle_nlane=32,",
+    "new": "                    cshuffle_nlane=16,"
+  },
+  {
+    "path": "kimi_fp4_moe_16384_opt_simplify.py",
+    "old": "            work_i32 = arith.index_cast(i32, work)\n            buffer_ops.buffer_store(c0_i32, out_rsrc, work_i32)\n",
+    "new": "            work_i32 = arith.index_cast(i32, work)\n"
+  },
+  {
+    "path": "kimi_fp4_moe_16384_opt_simplify.py",
+    "old": "                buffer_ops.buffer_store(packed, out_rsrc, work_i32)\n                scf.YieldOp([])\n",
+    "new": "                buffer_ops.buffer_store(packed, out_rsrc, work_i32)\n                scf.YieldOp([])\n\n            _if_zero = scf.IfOp(arith.cmpi(CmpIPredicate.sge, chunk, actual_n_chunks))\n            with ir.InsertionPoint(_if_zero.then_block):\n                buffer_ops.buffer_store(c0_i32, out_rsrc, work_i32)\n                scf.YieldOp([])\n"
+  }
+]

@@ -1,0 +1,7 @@
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-FileCopyrightText: Copyright 2025 FlyDSL Project Contributors
+SPDX-License-Identifier: Apache-2.0
+
+Literal replacements against kimi_fp4_moe_16384_opt_simplify.py from
+zigzagcai/zty_FlyDSL at c9e477e59005a72915c7d3b779761ee6c25bb489.
+Modified for MI355X by the ATOM lowering kernel agent using KDA.

@@ -563,6 +563,75 @@ def test_zty_tuned_changes_only_the_submitted_down_projection(tmp_path, monkeypa
             tune(invalid)
 
 
+def test_zty_xcd_replays_only_reviewed_edits(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import runpy
+    import subprocess
+
+    demo = ROOT / "examples/rocm"
+    script = runpy.run_path(str(demo / "export_zty.py"))
+    edits = json.loads((demo / "zty_xcd_edits.json").read_bytes())
+    module = script["MOE_MODULE"]
+    assert {edit["path"] for edit in edits} == {module}
+    stage = b"            dma_x_tile_to_lds(next_a_tile, lds_x_slots[next_a_slot])\n"
+    raw, proposal = (
+        stage + b"\n".join(edit[field].encode() for edit in edits)
+        for field in ("old", "new")
+    )
+    before, after = map(script["_protect_lds"], (raw, proposal))
+    modify = script["_xcd_candidate"]
+    for invalid in (before + before, after):
+        with pytest.raises(ValueError, match="edit target"):
+            modify(invalid)
+    with pytest.raises(ValueError, match="module digest"):
+        modify(before)
+    monkeypatch.setitem(
+        modify.__globals__, "XCD_MODULE_SHA256", hashlib.sha256(after).hexdigest()
+    )
+
+    def read(cmd):
+        sha, name = cmd[5].split(":")
+        assert sha == script["REVISION"]
+        if name == module:
+            return raw
+        if name == "kimi_fp4_moe_16384.py":
+            return (
+                b"TOKEN=16384\nMODEL_DIM=7168\nINTER_DIM=512\n"
+                b"EXPERTS=385\nTOPK=9\ndef _run_compiled(fn,args): fn(*args)\n"
+            )
+        return b""
+
+    monkeypatch.setattr(subprocess, "check_output", read)
+    task, solution = tmp_path / "kimi_moe", tmp_path / "solution"
+    args = [str(tmp_path), str(solution), "--xcd"]
+    with pytest.raises(SystemExit):
+        script["main"]([*args, "--tuned"])
+    with pytest.raises(ValueError, match="one zty optimization"):
+        script["export"](tmp_path, solution, xcd=True, tuned=True)
+    script["main"]([*args, "--moe-task", str(task)])
+    assert (solution / module).read_bytes() == after
+    assert (task / "baseline" / module).read_bytes() == before
+    assert script["FULL_MOE"] in (solution / "kernel.py").read_text()
+
+
+def test_zty_xcd_grid_covers_every_valid_tile_once():
+    # The four N tiles of each M block are distributed over 8 XCDs.
+    grid_m = (16384 * 9 + 385 * 127 + 127) // 128
+    assert grid_m == 1534
+    for active in range(grid_m + 1):
+        tiles = active * 4
+        per_xcd = (tiles + 7) >> 3
+        # Each XCD visits [xcd * per_xcd, (xcd+1) * per_xcd), clipped
+        # to the actual tile count. Every slot must exist in the fixed grid.
+        assert per_xcd * 8 <= grid_m * 4
+        covered = 0
+        for xcd in range(8):
+            assert min(tiles, xcd * per_xcd) == covered
+            covered += max(0, min(tiles - xcd * per_xcd, per_xcd))
+        assert covered == tiles
+
+
 def test_zty_atom_reference_is_independent_of_submission(tmp_path, monkeypatch):
     import runpy
     import subprocess

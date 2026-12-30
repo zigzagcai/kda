@@ -5,6 +5,8 @@
 
 import argparse
 import ast
+import hashlib
+import json
 import shutil
 import subprocess
 import sys
@@ -14,10 +16,12 @@ REVISION = "c9e477e59005a72915c7d3b779761ee6c25bb489"
 ROOT = Path(__file__).resolve().parent
 SCATTER = "kimi_mxfp4_scatter_reduce_q_16384"
 FULL_MOE = "run_kimi_fp4_mxfp4_moe_16384_all_flydsl"
+MOE_MODULE = "kimi_fp4_moe_16384_opt_simplify.py"
+XCD_MODULE_SHA256 = "c6a71df67bbc5fdf16225791d8d3b6ec4c34e9ccf76f8300ed488867d2ac3a15"
 SOURCES = (
     "LICENSE",
     "kimi_fp4_moe_16384.py",
-    "kimi_fp4_moe_16384_opt_simplify.py",
+    MOE_MODULE,
     "kernels/__init__.py",
     "kernels/kernels_common.py",
     "kernels/layout_utils.py",
@@ -91,9 +95,28 @@ def _tune_gemm2(data: bytes) -> bytes:
     return head + start + body + end + tail
 
 
+def _xcd_candidate(data: bytes) -> bytes:
+    """Replay the reviewed ATOM agent edits on the synchronized source."""
+    for edit in json.loads((ROOT / "zty_xcd_edits.json").read_bytes()):
+        old, new = edit["old"].encode(), edit["new"].encode()
+        if edit["path"] != MOE_MODULE or data.count(old) != 1:
+            raise ValueError("Unexpected zty XCD edit target")
+        data = data.replace(old, new, 1)
+    if hashlib.sha256(data).hexdigest() != XCD_MODULE_SHA256:
+        raise ValueError("Unexpected zty XCD module digest")
+    return data
+
+
 def export(
-    checkout: Path, solution: Path, *, full_moe: bool = False, tuned: bool = False
+    checkout: Path,
+    solution: Path,
+    *,
+    full_moe: bool = False,
+    tuned: bool = False,
+    xcd: bool = False,
 ) -> None:
+    if tuned and xcd:
+        raise ValueError("Choose one zty optimization")
     # Never import the checkout or execute its GPU selection or benchmark scripts.
     blobs = {
         name: subprocess.check_output(
@@ -103,16 +126,17 @@ def export(
     }
     shared = "kimi_fp4_moe_16384.py"
     blobs[shared] = _helpers(blobs[shared])
-    moe = "kimi_fp4_moe_16384_opt_simplify.py"
-    blobs[moe] = _protect_lds(blobs[moe])
+    blobs[MOE_MODULE] = _protect_lds(blobs[MOE_MODULE])
     if tuned:
-        blobs[moe] = _tune_gemm2(blobs[moe])
+        blobs[MOE_MODULE] = _tune_gemm2(blobs[MOE_MODULE])
+    if xcd:
+        blobs[MOE_MODULE] = _xcd_candidate(blobs[MOE_MODULE])
     solution.mkdir(parents=True)
     for name, data in blobs.items():
         path = solution / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
-    entry = FULL_MOE if full_moe or tuned else SCATTER
+    entry = FULL_MOE if full_moe or tuned or xcd else SCATTER
     (solution / "kernel.py").write_text(
         "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n"
         "# SPDX-License-Identifier: Apache-2.0\n"
@@ -174,10 +198,16 @@ def main(argv=None):
         type=Path,
         help="export full MoE and an independent directory for ATOM --cases",
     )
-    parser.add_argument(
+    optimization = parser.add_mutually_exclusive_group()
+    optimization.add_argument(
         "--tuned",
         action="store_true",
         help="export full MoE with MI355X GEMM2 tuning in the candidate only",
+    )
+    optimization.add_argument(
+        "--xcd",
+        action="store_true",
+        help="export the full MoE agent candidate with XCD tile scheduling, retiled GEMM2 and scale sorting",
     )
     args = parser.parse_args(argv)
     if args.moe_task is not None and args.moe_task.name != "kimi_moe":
@@ -197,6 +227,7 @@ def main(argv=None):
         args.solution,
         full_moe=baseline is not None,
         tuned=args.tuned,
+        xcd=args.xcd,
     )
     if args.moe_task is not None:
         export_moe_task(args.checkout, args.moe_task)
