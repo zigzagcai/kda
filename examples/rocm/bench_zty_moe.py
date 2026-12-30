@@ -5,8 +5,8 @@
 
 Run this integration probe only with the trusted output of export_zty.py.
 It times the complete graph, checks all outputs for finiteness, and compares
-sampled token rows with a separate PyTorch implementation of both projections.
-This is not a scored submission or a Kimi-K3.1-Pro model benchmark.
+all token rows with a separate PyTorch implementation of both projections.
+Use the independent judge for scored submissions.
 """
 
 import argparse
@@ -53,7 +53,7 @@ def decode(packed, scales):
 
 
 def requantize(x, *, truncate_max=False):
-    """Round each 32-column block to MXFP4, then dequantize for torch.bmm."""
+    """Round each 32-column block to MXFP4, then dequantize for the reference."""
     grouped = x.float().reshape(*x.shape[:-1], -1, 32)
     bits = grouped.abs().amax(-1, keepdim=True).view(torch.int32)
     if truncate_max:
@@ -66,24 +66,31 @@ def requantize(x, *, truncate_max=False):
 
 
 def reference(x, ids, weights, first, second):
-    """Evaluate selected tokens with all nine routes and unshuffled weights."""
-    outputs = []
-    for row, experts, probs in zip(x, ids, weights, strict=True):
-
-        def project(pair, vector, chosen=experts):
-            q, scales = pair
-            w = decode(q[chosen], scales[chosen])
-            return torch.bmm(w, vector.unsqueeze(-1)).squeeze(-1)
-
-        hidden = requantize(row).expand(ROUTES, -1)
-        gate, up = project(first, hidden).chunk(2, dim=-1)
+    """Group by expert in PyTorch, then scatter to the original route order."""
+    tokens, routes = ids.shape
+    chosen = ids.flatten().long()
+    counts = torch.bincount(chosen, minlength=len(first[0])).tolist()
+    order = chosen.argsort().split(counts)
+    hidden = requantize(x)
+    outputs = torch.empty(
+        (tokens * routes, x.shape[-1]), dtype=torch.float32, device=x.device
+    )
+    for expert, slots in enumerate(order):
+        if slots.numel() == 0:
+            continue
+        inputs = hidden[slots // routes]
+        w1 = decode(first[0][expert], first[1][expert])
+        w2 = decode(second[0][expert], second[1][expert])
+        gate, up = torch.nn.functional.linear(inputs, w1).chunk(2, dim=-1)
         intermediate = requantize(torch.nn.functional.silu(gate) * up)
-        result = requantize(project(second, intermediate), truncate_max=True)
-        outputs.append((result * probs[:, None]).sum(0))
-    return torch.stack(outputs).bfloat16()
+        projected = torch.nn.functional.linear(intermediate, w2)
+        outputs[slots] = requantize(projected, truncate_max=True)
+    return (
+        (outputs.view(tokens, routes, -1) * weights.unsqueeze(-1)).sum(dim=1).bfloat16()
+    )
 
 
-def inputs(seed, device):
+def inputs(seed, device, balanced):
     rng = torch.Generator(device=device).manual_seed(seed)
     options = {"generator": rng, "device": device}
 
@@ -107,12 +114,16 @@ def inputs(seed, device):
     shared = torch.full((M, 1), EXPERTS - 1, device=device, dtype=torch.int32)
     ids = torch.cat((shared, indices.int()), dim=1)
     weights = torch.cat((torch.ones_like(values[:, :1]), values), dim=1)
+    if balanced:
+        # Give the eight routed experts together the same mass as the shared
+        # expert so a layout error on a small routed contribution is visible.
+        weights[:, 1:] /= weights[:, 1:].sum(dim=1, keepdim=True)
     return (x, a, b, ids, weights, sa, sb), (first, second)
 
 
 @torch.inference_mode()
-def probe(fn, seed, device):
-    args, matrices = inputs(seed, device)
+def probe(fn, seed, device, *, balanced=False):
+    args, matrices = inputs(seed, device, balanced)
     x, _, _, ids, weights, _, _ = args
     output = fn(*args)
     if (
@@ -121,22 +132,30 @@ def probe(fn, seed, device):
         or not torch.isfinite(output).all().item()
     ):
         raise ValueError("invalid full MoE output")
-    sample = torch.linspace(0, M - 1, 16, device=device).long()
-    expected = reference(x[sample], ids[sample], weights[sample], *matrices).float()
-    actual = output[sample].float()
+    expected = reference(x, ids, weights, *matrices).float()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.current_stream(device)):
+        replayed = fn(*args)
+    graph.replay()
+    if not torch.equal(output, replayed):
+        raise ValueError("eager output differs from graph replay")
+    actual = replayed.float()
     delta = actual - expected
     # Block-scale changes near FP4 rounding boundaries can affect entire groups.
     # Report both errors. Only the dedicated scatter task checks exact equality.
+    dot = (actual * expected).sum(dtype=torch.float64)
+    a_norm = actual.square().sum(dtype=torch.float64).sqrt()
+    b_norm = expected.square().sum(dtype=torch.float64).sqrt()
     metrics = {
-        "sampled_rows": len(sample),
-        "cosine": torch.nn.functional.cosine_similarity(
-            actual.flatten(), expected.flatten(), dim=0
-        ).item(),
-        "relative_l2": (delta.norm() / expected.norm()).item(),
+        "checked_rows": len(actual),
+        "balanced": balanced,
+        "cosine": (dot / (a_norm * b_norm)).item(),
+        "relative_l2": (delta.square().sum(dtype=torch.float64).sqrt() / b_norm).item(),
         "max_abs": delta.abs().max().item(),
+        "different_elements": torch.count_nonzero(delta).item(),
     }
-    if not (metrics["cosine"] >= 0.99 and metrics["relative_l2"] <= 0.15):
-        raise ValueError(f"PyTorch sample check failed: {metrics}")
+    if not (metrics["cosine"] >= 0.999 and metrics["relative_l2"] <= 0.03):
+        raise ValueError(f"PyTorch full check failed: {metrics}")
     samples = hip_timer.time_reference(
         torch, device, fn, args, warmup=3, iters=21, graph=True, keep_busy=False
     )
@@ -160,6 +179,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("solution", type=Path, help="trusted export_zty.py directory")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--balanced", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if not rocm.enabled(torch) or torch.cuda.device_count() != 1:
@@ -174,7 +194,12 @@ def main():
 
     device = torch.device("cuda:0")
     with torch.cuda.stream(torch.cuda.Stream(device=device)):
-        result = probe(run_kimi_fp4_mxfp4_moe_16384_all_flydsl, args.seed, device)
+        result = probe(
+            run_kimi_fp4_mxfp4_moe_16384_all_flydsl,
+            args.seed,
+            device,
+            balanced=args.balanced,
+        )
     with args.out.open("x") as f:
         json.dump(result, f, allow_nan=False, indent=2)
     print(json.dumps(result, allow_nan=False))
