@@ -556,3 +556,63 @@ def test_zty_tuned_changes_only_the_submitted_down_projection(tmp_path, monkeypa
     ):
         with pytest.raises(ValueError, match="GEMM2 setting"):
             tune(invalid)
+
+
+def test_zty_atom_reference_is_independent_of_submission(tmp_path, monkeypatch):
+    import runpy
+    import subprocess
+
+    script = runpy.run_path(str(ROOT / "examples/rocm/export_zty.py"))
+    module = "kimi_fp4_moe_16384_opt_simplify.py"
+    blobs = {
+        module: (
+            b"from kernels.layout_utils import x\n"
+            b"from kimi_fp4_moe_16384 import TOKEN\n"
+            b"def fill():\n    if True:\n        if True:\n"
+            b"            dma_x_tile_to_lds(next_a_tile, lds_x_slots[next_a_slot])\n"
+            b"def compile_kimi_mxfp4_gemm2_mxfp4out_16384():\n"
+            b"    tile_n = 256\n    persistent_ctas = 256\n"
+            b'    module_name = "gemm_v8_dppamax"\n'
+            b"    op(\n                    cshuffle_nlane=32,\n    )\n"
+            b"def kimi_mxfp4_gemm2_mxfp4out_16384(\n): pass\n"
+        ),
+        "kimi_fp4_moe_16384.py": (
+            b"TOKEN=16384\nMODEL_DIM=7168\nINTER_DIM=512\nEXPERTS=385\nTOPK=9\n"
+            b"def _run_compiled(fn,args): fn(*args)\n"
+        ),
+        "kernels/layout_utils.py": b"from kernels.kernels_common import x\n",
+        "LICENSE": b"preserve this notice",
+    }
+    reads = []
+
+    def read(cmd):
+        sha, name = cmd[5].split(":")
+        assert sha == script["REVISION"]
+        reads.append(name)
+        return blobs.get(name, b"")
+
+    monkeypatch.setattr(subprocess, "check_output", read)
+    solution, baseline = tmp_path / "solution", tmp_path / "baseline"
+    main = script["main"]
+    args = [str(tmp_path), str(solution), "--tuned", "--atom-reference"]
+    for path in (tmp_path, solution, solution / "cases"):
+        with pytest.raises(SystemExit):
+            main([*args, str(path)])
+    assert not reads and not solution.exists()
+    main([*args, str(baseline)])
+    assert reads == list(script["SOURCES"]) * 2
+    assert "from .atom_cases import make_cases" in (baseline / "kernel.py").read_text()
+    assert (baseline / "oracle.py").is_file() and not (solution / "oracle.py").exists()
+    assert "from ..kernels." in (baseline / "kernels/layout_utils.py").read_text()
+    assert "from .kimi_fp4" in (baseline / module).read_text()
+    assert "from .kernels." in (baseline / module).read_text()
+    assert "from kernels." in (solution / module).read_text()
+    assert "tile_n = 128" in (solution / module).read_text()
+    assert "tile_n = 256" in (baseline / module).read_text()
+    for root in (baseline, solution):
+        assert "gpu.barrier()" in (root / module).read_text()
+        assert (root / "LICENSE").read_bytes() == blobs["LICENSE"]
+        assert script["FULL_MOE"] in (root / "kernel.py").read_text()
+    with pytest.raises(SystemExit):
+        main([*args, str(tmp_path / "other")])
+    assert not (tmp_path / "other").exists()

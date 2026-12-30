@@ -69,3 +69,33 @@ def test_reference_routes_and_empty_expert():
     for wrong in (actual.float(), actual[:1], -actual, actual * float("nan")):
         with pytest.raises(ValueError):
             probe["check_reference"](wrong, expected)
+
+
+def test_atom_cases_keep_fresh_seeded_input_sets(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    calls = []
+
+    def inputs(seed, device, balanced):
+        calls.append((seed, device, balanced))
+        scales = torch.arange(6, dtype=torch.uint8).view(1, 2, 3)
+        return (seed, balanced, scales, scales.clone()), None
+
+    monkeypatch.setitem(sys.modules, "test_zty.oracle", SimpleNamespace(inputs=inputs))
+    source = (
+        Path(__file__).resolve().parents[2] / "examples/rocm/kimi_moe/atom_cases.py"
+    )
+    case = runpy.run_path(str(source), run_name="test_zty.atom_cases")
+    seed = torch.initial_seed()
+    cases = case["make_cases"](SimpleNamespace(run=lambda *args: args), {})
+    focus, guard = cases["focus"](), cases["guard"]()
+    assert calls == [
+        (seed, torch.device("cuda:0"), False),
+        (seed + 1, torch.device("cuda:0"), True),
+    ]
+    assert focus[:2] == (seed, False) and guard[:2] == (seed + 1, True)
+    for i in (2, 3):
+        assert focus[i].shape == (1, 2, 3) and guard[i].shape == (6,)
+        assert torch.equal(focus[i].flatten(), guard[i])
+        assert cases["guard"]()[i] is guard[i]

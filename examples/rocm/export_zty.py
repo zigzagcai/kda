@@ -7,6 +7,7 @@ import argparse
 import ast
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 REVISION = "c9e477e59005a72915c7d3b779761ee6c25bb489"
@@ -135,29 +136,75 @@ def export_moe_task(checkout: Path, task: Path) -> None:
     shutil.copyfile(template / "task.toml.in", task / "task.toml")
 
 
-if __name__ == "__main__":
+def export_atom_reference(checkout: Path, reference: Path) -> None:
+    """Keep the pinned baseline's imports separate from the submitted modules."""
+    from kda.export import _rewrite_imports
+
+    export(checkout, reference, full_moe=True)
+    local = {
+        path.stem
+        for path in reference.iterdir()
+        if path.suffix == ".py" or path.is_dir()
+    }
+    for path in sorted(reference.rglob("*.py")):
+        source = path.read_text()
+        rewritten = _rewrite_imports(
+            source, path.relative_to(reference), Path("."), local
+        )
+        if rewritten != source:
+            path.write_text(rewritten)
+    shutil.copyfile(ROOT / "bench_zty_moe.py", reference / "oracle.py")
+    shutil.copyfile(ROOT / "kimi_moe/atom_cases.py", reference / "atom_cases.py")
+    with (reference / "kernel.py").open("a") as f:
+        f.write("from .atom_cases import make_cases\n")
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
     parser.add_argument("solution", type=Path)
-    parser.add_argument(
+    companion = parser.add_mutually_exclusive_group()
+    companion.add_argument(
         "--moe-task",
         type=Path,
         help="export full MoE and stage its task in a new directory",
+    )
+    companion.add_argument(
+        "--atom-reference",
+        type=Path,
+        help="export full MoE and an independent directory for ATOM --cases",
     )
     parser.add_argument(
         "--tuned",
         action="store_true",
         help="export full MoE with MI355X GEMM2 tuning in the candidate only",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.moe_task is not None and args.moe_task.name != "kimi_moe":
         parser.error("--moe-task requires a new directory named kimi_moe")
+    baseline = args.moe_task or args.atom_reference
+    for path in (args.solution, baseline):
+        if path is not None and (path.exists() or path.is_symlink()):
+            parser.error(f"expected a new output directory: {path}")
+    if baseline is not None:
+        a, b = args.solution.resolve(), baseline.resolve()
+        if a.is_relative_to(b) or b.is_relative_to(a):
+            parser.error(
+                "the two outputs must be separate, non-overlapping directories"
+            )
     export(
         args.checkout,
         args.solution,
-        full_moe=args.moe_task is not None,
+        full_moe=baseline is not None,
         tuned=args.tuned,
     )
     if args.moe_task is not None:
         export_moe_task(args.checkout, args.moe_task)
+    if args.atom_reference is not None:
+        export_atom_reference(args.checkout, args.atom_reference)
     print(f"{REVISION} -> {args.solution}")
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT.parents[1] / "src"))
+    main()

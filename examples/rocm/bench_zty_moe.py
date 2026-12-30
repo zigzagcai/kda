@@ -20,8 +20,6 @@ from pathlib import Path
 
 import torch
 
-from kda.harness import hip_timer, rocm
-
 M, H, I, EXPERTS, ROUTES = 16384, 7168, 512, 385, 9
 
 
@@ -148,6 +146,8 @@ def check_reference(actual, expected):
 
 @torch.inference_mode()
 def probe(fn, seed, device, *, balanced=False):
+    from kda.harness import hip_timer
+
     args, matrices = inputs(seed, device, balanced)
     x, _, _, ids, weights, _, _ = args
     output = fn(*args)
@@ -205,6 +205,8 @@ def probe(fn, seed, device, *, balanced=False):
 
 
 def main():
+    from kda.harness import rocm
+
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument(
