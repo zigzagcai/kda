@@ -3,6 +3,8 @@
 
 """Contract tests for the scoped BM16 source transformation and ordered oracle."""
 
+import hashlib
+import json
 import runpy
 import subprocess
 from pathlib import Path
@@ -126,6 +128,62 @@ def test_reject_changed_atomic_epilogue(tmp_path, pinned):
     with pytest.raises(ValueError, match="BM16 section"):
         EXPORT["export"](tmp_path, tmp_path / "untrusted", bm16="ordered")
     assert not (tmp_path / "untrusted").exists()
+
+
+def test_reviewed_bm16_only_patches_the_candidate(tmp_path, pinned, monkeypatch):
+    edits = json.loads((ROOT / "zty_bm16_edits.json").read_bytes())
+    assert len(edits) == 10 and {e["path"] for e in edits} == {MODULE}
+    # Put the actual edit anchors inside a string in the minimal test module.
+    # The digest of this fixture must be refused until explicitly selected.
+    old, new = ("\n".join(e[k] for e in edits).encode() for k in ("old", "new"))
+    pinned[MODULE] = b"fixture = r'''\n" + old + b"\n'''\n" + pinned[MODULE]
+    output = tmp_path / "candidate"
+    task = tmp_path / "kimi_bm16"
+    argv = ["src", str(output), "--bm16", "reviewed", "--moe-task", str(task)]
+    with pytest.raises(ValueError, match="module digest"):
+        EXPORT["main"](argv)
+    assert not output.exists() and not task.exists()
+    ordered = tmp_path / "ordered"
+    EXPORT["main"](["src", str(ordered), "--bm16", "ordered"])
+    before = (ordered / MODULE).read_bytes()
+    after = before.replace(old, new)
+    assert before != after
+    monkeypatch.setitem(
+        EXPORT["_bm16"].__globals__,
+        "BM16_REVIEWED_SHA256",
+        hashlib.sha256(after).hexdigest(),
+    )
+    EXPORT["main"](argv)
+    assert (output / MODULE).read_bytes() == after
+    assert (task / "baseline" / MODULE).read_bytes() == before
+    for name in ("kernel.py", "bm16_layout.py", "LICENSE"):
+        assert (output / name).read_bytes() == (ordered / name).read_bytes()
+    with pytest.raises(ValueError, match="edit target"):
+        EXPORT["_reviewed"](after, MODULE, "zty_bm16_edits.json", "")
+
+
+def test_ordered_agent_probe_checks_jit_keys_and_times_same_code(monkeypatch):
+    pytest.importorskip("torch")
+    monkeypatch.syspath_prepend(str(ROOT))
+    probe = runpy.run_path(str(ROOT / "bench_zty_bm16.py"))
+    mod = SimpleNamespace(
+        compile_kimi_mxfp4_sort_zero_init_bm16=lambda: SimpleNamespace(
+            manager_key="same"
+        )
+    )
+    with pytest.raises(ValueError, match="distinct FlyDSL"):
+        probe["_review_keys"]({"ordered": mod, "reviewed": mod})
+
+    def measure(torch, device, fn, args, *, graph, **kw):
+        return [fn + int(graph)] * kw["iters"]
+
+    monkeypatch.setattr(probe["hip_timer"], "time_reference", measure)
+    report = probe["_review_timing"]({"ordered": 2, "reviewed": 1}, (), "cpu", 0, False)
+    assert report["ratios"] == {
+        "repeat": {"graph": 1.0, "eager": 1.0},
+        "reviewed": {"graph": 1.5, "eager": 2.0},
+    }
+    assert len(report["samples_ms"]["repeat"]["graph"]) == 12
 
 
 def test_ordered_oracle_respects_slots_and_rounding():

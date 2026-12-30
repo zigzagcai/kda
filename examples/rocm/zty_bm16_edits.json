@@ -1,0 +1,52 @@
+[
+  {
+    "path": "kimi_fp4_moe_small_bm16.py",
+    "old": "    k_stages = 2\n    a_stages = 3\n    a_elem_vec_pack = 2",
+    "new": "    k_stages = 3\n    a_stages = 4\n    a_elem_vec_pack = 2"
+  },
+  {
+    "path": "kimi_fp4_moe_small_bm16.py",
+    "old": "            grid=(INLINE_ZERO_CTAS + 1, 1, 1),\n            block=(threads, 1, 1),",
+    "new": "            grid=(1, 1, 1),\n            block=(threads, 1, 1),"
+  },
+  {
+    "path": "kimi_fp4_moe_small_bm16.py",
+    "old": "            for k_tile in range_constexpr(k_stages):\n                inline_quant_tile(k_tile, k_tile)\n                b_stages.append(load_b_tile(k_tile))\n                b_scale_stages.append(load_b_scale_tile(k_tile))\n",
+    "new": "            hq = []\n            for k_tile in range_constexpr(k_stages + 1):\n                hq.append((inline_quant_load_half(k_tile, 0), inline_quant_load_half(k_tile, 1)))\n            for k_tile in range_constexpr(k_stages):\n                b_stages.append(load_b_tile(k_tile))\n                b_scale_stages.append(load_b_scale_tile(k_tile))\n            for k_tile in range_constexpr(k_stages):\n                pe0 = inline_quant_finish_half(k_tile, k_tile, 0, hq[k_tile][0])\n                pe1 = inline_quant_finish_half(k_tile, k_tile, 1, hq[k_tile][1])\n                inline_quant_write_scale(k_tile, pe0, pe1)\n            pending_h = hq[k_stages]\n"
+  },
+  {
+    "path": "kimi_fp4_moe_small_bm16.py",
+    "old": "                h4_0 = inline_quant_load_half(next_k_tile, 0)\n                h4_1 = inline_quant_load_half(next_k_tile, 1)\n                rocdl.sched_barrier(0)",
+    "new": "                h4_0 = pending_h[0]\n                h4_1 = pending_h[1]\n                if const_expr(next_k_tile + 1 < num_k_tiles):\n                    pending_h = (\n                        inline_quant_load_half(next_k_tile + 1, 0),\n                        inline_quant_load_half(next_k_tile + 1, 1),\n                    )\n                rocdl.sched_barrier(0)"
+  },
+  {
+    "path": "kimi_fp4_moe_small_bm16.py",
+    "old": "            acc = [arith.constant_vector(0.0, vec4_f32)] * num_acc_n\n\n            guarded_load_a_to_lds(0, 0)",
+    "new": "            acc = [arith.constant_vector(0.0, vec4_f32)] * num_acc_n\n\n            pre_m_lane = tx // arith.constant(32, index=True)\n            pre_packed = []\n            pre_weight = []\n            for mr in range_constexpr(BM16 // 8):\n                pre_pos = m_row + arith.constant(mr * 8, index=True) + pre_m_lane\n                pre_packed.append(_global_load_i32(sorted_token_ptr, pre_pos))\n                pre_weight.append(_global_load_f32(sorted_weights_ptr, pre_pos))\n\n            guarded_load_a_to_lds(0, 0)"
+  },
+  {
+    "path": "kimi_fp4_moe_small_bm16.py",
+    "old": "                packed = _global_load_i32(sorted_token_ptr, sorted_pos)\n                token_id = packed & arith.constant(0x00FFFFFF, type=i32)",
+    "new": "                packed = pre_packed[mr]\n                token_id = packed & arith.constant(0x00FFFFFF, type=i32)"
+  },
+  {
+    "path": "kimi_fp4_moe_small_bm16.py",
+    "old": "                    weight = _global_load_f32(sorted_weights_ptr, sorted_pos)\n                    for s_idx in range_constexpr(4):",
+    "new": "                    weight = pre_weight[mr]\n                    for s_idx in range_constexpr(4):"
+  },
+  {
+    "path": "kimi_fp4_moe_small_bm16.py",
+    "old": "        with ir.InsertionPoint(sort_if.then_block):\n            if tx < c_experts_idx:",
+    "new": "        with ir.InsertionPoint(sort_if.then_block):\n            pre_total = ArithValue(i32_m) * c_topk\n            pre_routes = []\n            for it in range_constexpr(2):\n                pre_idx = tx_i32 + arith.constant(it * threads, type=i32)\n                pre_ok = arith.cmpi(CmpIPredicate.slt, pre_idx, pre_total)\n                pre_ci = arith.select(pre_ok, pre_idx, pre_total - c1_i32)\n                pre_eid = ArithValue(_global_load_i32(topk_ptr, pre_ci))\n                pre_w = _global_load_f32(weight_ptr, pre_ci)\n                pre_routes.append((pre_ok, pre_idx, pre_eid, pre_w))\n            if tx < c_experts_idx:"
+  },
+  {
+    "path": "kimi_fp4_moe_small_bm16.py",
+    "old": "            count_loop = scf.ForOp(\n                tx * arith.constant(4, index=True),\n                total_pairs_idx,\n                c_threads_idx * arith.constant(4, index=True),\n            )\n            with ir.InsertionPoint(count_loop.body):\n                idx = count_loop.induction_variable\n                ids = _global_load_i32_vec(topk_ptr, idx, 4)\n                for lane in range_constexpr(4):\n                    eid = ArithValue(\n                        vector.extract(ids, static_position=[lane], dynamic_position=[])\n                    )\n                    _lds_atomic_add_i32(count, eid, c1_i32)\n                scf.YieldOp([])\n            gpu.barrier()",
+    "new": "            for it in range_constexpr(2):\n                if_cnt = scf.IfOp(pre_routes[it][0])\n                with ir.InsertionPoint(if_cnt.then_block):\n                    _lds_atomic_add_i32(count, pre_routes[it][2], c1_i32)\n                    scf.YieldOp([])\n            gpu.barrier()"
+  },
+  {
+    "path": "kimi_fp4_moe_small_bm16.py",
+    "old": "            token_id_init = tx_i32 // c_topk\n            topk_id_init = tx_i32 % c_topk\n            place_loop = scf.ForOp(\n                tx,\n                total_pairs_idx,\n                c_threads_idx,\n                [arith._to_raw(token_id_init), arith._to_raw(topk_id_init)],\n            )\n            with ir.InsertionPoint(place_loop.body):\n                idx = place_loop.induction_variable\n                token_id = ArithValue(place_loop.inner_iter_args[0])\n                topk_id = ArithValue(place_loop.inner_iter_args[1])\n                idx_i32 = arith.index_cast(i32, idx)\n                eid = ArithValue(_global_load_i32(topk_ptr, idx_i32))\n                eid_idx = eid.index_cast(T.index)\n                pos = _lds_atomic_add_i32(counter, eid, c1_i32)\n                start = ArithValue(memref.load(cumsum, [eid_idx]))\n                sp = start + pos\n                packed_id = (token_id & c_token_mask) | (topk_id << c_topk_shift)\n                route_w = _global_load_f32(weight_ptr, idx_i32)\n                _global_store_i32(sorted_ptr, sp, packed_id)\n                _global_store_i32(mindices_ptr, sp, token_id & c_token_mask)\n                _global_store_f32(sorted_weight_ptr, sp, route_w)\n                _global_store_i32(reverse_ptr, idx_i32, sp)\n                next_token_id = token_id + arith.constant(threads // TOPK, type=i32)\n                next_topk_id = topk_id + arith.constant(threads % TOPK, type=i32)\n                carry = arith.cmpi(CmpIPredicate.sge, next_topk_id, c_topk)\n                next_topk_id = arith.select(carry, next_topk_id - c_topk, next_topk_id)\n                next_token_id = arith.select(carry, next_token_id + c1_i32, next_token_id)\n                scf.YieldOp([arith._to_raw(next_token_id), arith._to_raw(next_topk_id)])\n            gpu.barrier()",
+    "new": "            for it in range_constexpr(2):\n                pl_ok, pl_idx, pl_eid, pl_w = pre_routes[it]\n                if_place = scf.IfOp(pl_ok)\n                with ir.InsertionPoint(if_place.then_block):\n                    pl_token = ArithValue(pl_idx) // c_topk\n                    pl_topk = ArithValue(pl_idx) - pl_token * c_topk\n                    pl_eid_idx = pl_eid.index_cast(T.index)\n                    pl_pos = _lds_atomic_add_i32(counter, pl_eid, c1_i32)\n                    pl_start = ArithValue(memref.load(cumsum, [pl_eid_idx]))\n                    pl_sp = pl_start + pl_pos\n                    pl_packed = (pl_token & c_token_mask) | (pl_topk << c_topk_shift)\n                    _global_store_i32(sorted_ptr, pl_sp, pl_packed)\n                    _global_store_i32(mindices_ptr, pl_sp, pl_token & c_token_mask)\n                    _global_store_f32(sorted_weight_ptr, pl_sp, pl_w)\n                    _global_store_i32(reverse_ptr, pl_idx, pl_sp)\n                    scf.YieldOp([])\n            gpu.barrier()"
+  }
+]

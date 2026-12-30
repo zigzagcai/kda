@@ -8,9 +8,9 @@ are synthetic. See the [task contract](../examples/rocm/kimi_bm16/TASK.md)
 for the preshuffled weight and E8M0 layouts. For Kimi-K3.1-Pro, use the
 [896-expert shard](flydsl.md#judge-the-kimi-k31-pro-expert-shard).
 
-## What the two exports compute
+## What the exports compute
 
-Both exports sort the routes, quantize activations inline, compute gate
+All three exports sort the routes, quantize activations inline, compute gate
 and up projections, apply gated SiLU, requantize to MXFP4 and run the
 second projection. Each route weight multiplies its FP32 projection.
 The 16,384-token implementation has a different epilogue that requantizes
@@ -26,8 +26,12 @@ the second projection to MXFP4.
   tensor uses 9 × 7168 BF16 values per token, or 15.75 MiB for 128 tokens.
   The judge requires zero absolute and relative error against this ordered
   baseline. An atomic output can legitimately differ.
+- `--bm16 reviewed` applies the [ten agent edits](../examples/rocm/zty_bm16_edits.json)
+  to the ordered implementation. It retains the same public `run` contract.
+  Its internal sort no longer clears the output because the final reduction
+  writes every element. This sort must never feed the atomic implementation.
 
-Both versions include a GEMM2 synchronization fix. Four waves read the
+All versions include a GEMM2 synchronization fix. Four waves read the
 activation tile from LDS before the epilogue reuses that allocation for
 accumulators. The [exporter](../examples/rocm/export_zty.py) inserts a
 workgroup barrier after the last read. In the first eight-device check,
@@ -47,9 +51,12 @@ export SMALL="$(mktemp -d "$WORK/bm16.XXXXXX")"
 "$PY" "$DEMO/export_zty.py" "$ZTY" "$SMALL/atomic" --bm16 atomic
 "$PY" "$DEMO/export_zty.py" "$ZTY" "$SMALL/ordered" --bm16 ordered \
   --moe-task "$SMALL/kimi_bm16"
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$SMALL/reviewed" --bm16 reviewed
 for mode in cuda_graph eager; do
-  "$PY" "$DEMO/judge.py" "$SMALL/score-$mode" --task kimi_bm16 \
-    --zty-checkout "$ZTY" --solution "$SMALL/ordered" --mode "$mode"
+  for package in ordered reviewed; do
+    "$PY" "$DEMO/judge.py" "$SMALL/score-$package-$mode" --task kimi_bm16 \
+      --zty-checkout "$ZTY" --solution "$SMALL/$package" --mode "$mode"
+  done
 done
 ```
 
@@ -158,4 +165,52 @@ reported speed ratio needs confirmation with alternating measurements.
 | --- | --- |
 | Synchronized atomic | `356be9140169edeb6035261a49337fa46e695d18f946e5dbebfc1ee62def0d79` |
 | Ordered | `c096dee11e77a7f12ab7dda568898658a5f98a0495a0d69de3b31c7ab327c151` |
+| Reviewed | `5c8410f230fbc72ab35601b8ce76adaf31ff4e4b9055300d01bfc081eb9a6c85` |
 | ATOM cases | `52b9dfc3e40625b7fb56c8ebe2b2ba90963391ab5e308da4b08e925f48c4e14b` |
+
+## Reviewed BM16 experiment
+
+The ATOM agent started with `ordered`. Its fourth submission preloads
+route IDs and weights during sorting, stages more inline quantization
+and GEMM1 loads, and fetches GEMM2 output metadata early. The sort's
+two rounds of 1024 threads cover the largest input of 1152 routes.
+The package passed review, exact checks and the independent rerun.
+The 128-token focus measured 0.9972× during judging and 0.9977× during
+the rerun. The four-token guard measured 1.0785× and 1.0796×. **The
+focus did not pass the performance gate.** Keep the ordered baseline.
+
+Both native modes accepted all six sizes, including the changed inputs.
+The overall graph and eager ratios were 1.0186× and 1.0017×. The
+same-code control measured 1.0104× and 0.9452× in separate judge
+processes. We therefore compared all three in one process per device.
+
+For the paired probe, add `-v "$SMALL/reviewed:/reviewed:ro"` to the
+container options above and `--reviewed /reviewed` to the probe options.
+Use indices 0 through 7 for both `seed=350809 replays=64` and
+`seed=671743 replays=128`. The probe requires distinct FlyDSL cache
+keys for the two ordered sorts and both projections. It checks random,
+concentrated and widely spread routing against PyTorch and against
+the sum of nine single-route atomic replays. It also checks reversal,
+zeroing and restoration of graph inputs.
+
+All 96 cases passed. The two ordered implementations each completed
+9,216 bitwise replay checks. The 288 PyTorch comparisons had maximum
+relative L2 error 0.0000842. Each timing round rotates three entries
+through all six execution orders twice, with four warmups and 21 HIP
+event samples per entry and mode. The second baseline entry invokes
+the same function. The table shows the median of 16 per-device, per-seed
+ratios of the baseline time to the corresponding time. A win means
+the reviewed package was faster than the first baseline entry.
+
+| Tokens | Graph repeat | Graph reviewed | Wins | Eager repeat | Eager reviewed | Wins |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1.00065× | 1.01457× | 16 | 0.99911× | 1.01009× | 16 |
+| 8 | 0.99987× | 1.00773× | 16 | 1.00012× | 1.00804× | 16 |
+| 16 | 0.99977× | 1.00707× | 16 | 1.00023× | 1.00744× | 16 |
+| 32 | 1.00081× | 0.99896× | 5 | 0.99953× | 0.99693× | 4 |
+| 64 | 1.00067× | 1.00489× | 16 | 0.99997× | 1.00444× | 16 |
+| 128 | 1.00017× | 1.00634× | 16 | 1.00024× | 1.00613× | 16 |
+
+The 32-token slowdown appeared in both passes. The other five sizes
+showed small gains in this interleaved test. Neither result establishes
+an end-to-end serving improvement.

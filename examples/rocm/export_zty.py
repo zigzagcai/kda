@@ -19,6 +19,9 @@ FULL_MOE = "run_kimi_fp4_mxfp4_moe_16384_all_flydsl"
 MOE_MODULE = "kimi_fp4_moe_16384_opt_simplify.py"
 BM16_MODULE = "kimi_fp4_moe_small_bm16.py"
 BM16_HELPERS = "kimi_fp4_moe_16384_opt.py"
+BM16_REVIEWED_SHA256 = (
+    "19695a4a016a655b9ce761a51a8aacce8d7cc2a5e0a1fb8b1da1b508b87aa342"
+)
 XCD_MODULE_SHA256 = "c6a71df67bbc5fdf16225791d8d3b6ec4c34e9ccf76f8300ed488867d2ac3a15"
 SKIP_PADDING_MODULE_SHA256 = (
     "e621e8a95fd6d4b196aaf0b74056f8c2a3f25c1e56f7a401dbff5ca58ddc77ba"
@@ -111,21 +114,25 @@ def _tune_gemm2(data: bytes) -> bytes:
     return head + start + body + end + tail
 
 
+def _reviewed(data: bytes, module: str, edits: str, expected: str) -> bytes:
+    """Replay the reviewed ATOM agent edits on one synchronized module."""
+    for edit in json.loads((ROOT / edits).read_bytes()):
+        old, new = edit["old"].encode(), edit["new"].encode()
+        if edit["path"] != module or data.count(old) != 1:
+            raise ValueError(f"Unexpected {module} edit target")
+        data = data.replace(old, new, 1)
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(f"Unexpected {module} module digest")
+    return data
+
+
 def _xcd_candidate(data: bytes, *, skip_padding=False) -> bytes:
-    """Replay the reviewed ATOM agent edits on the synchronized source."""
     edits, expected = (
         ("zty_xcd_skip_padding_edits.json", SKIP_PADDING_MODULE_SHA256)
         if skip_padding
         else ("zty_xcd_edits.json", XCD_MODULE_SHA256)
     )
-    for edit in json.loads((ROOT / edits).read_bytes()):
-        old, new = edit["old"].encode(), edit["new"].encode()
-        if edit["path"] != MOE_MODULE or data.count(old) != 1:
-            raise ValueError("Unexpected zty XCD edit target")
-        data = data.replace(old, new, 1)
-    if hashlib.sha256(data).hexdigest() != expected:
-        raise ValueError("Unexpected zty XCD module digest")
-    return data
+    return _reviewed(data, MOE_MODULE, edits, expected)
 
 
 def _section(source: str, start: str, end: str) -> str:
@@ -205,8 +212,12 @@ def _bm16(blobs: dict[str, bytes], mode: str) -> None:
             "# KDA modification: store each weighted route separately for an ordered sum.\n"
             + source
         )
-    compile(source, BM16_MODULE, "exec")
-    blobs[BM16_MODULE] = source.encode()
+    data = source.encode()
+    if mode == "reviewed":
+        data = _reviewed(data, BM16_MODULE, "zty_bm16_edits.json", BM16_REVIEWED_SHA256)
+        mode = "ordered"
+    compile(data, BM16_MODULE, "exec")
+    blobs[BM16_MODULE] = data
     blobs["kernel.py"] = (template / f"{mode}.py").read_bytes()
     blobs["bm16_layout.py"] = (template / "layout.py").read_bytes()
 
@@ -221,8 +232,8 @@ def export(
     xcd_skip_padding: bool = False,
     bm16: str | None = None,
 ) -> None:
-    if bm16 not in (None, "atomic", "ordered"):
-        raise ValueError("expected atomic or ordered BM16")
+    if bm16 not in (None, "atomic", "ordered", "reviewed"):
+        raise ValueError("expected atomic, ordered or reviewed BM16")
     if sum((tuned, xcd, xcd_skip_padding, bool(bm16))) > 1:
         raise ValueError("Choose one zty optimization")
     # Never import the checkout or execute its GPU selection or benchmark scripts.
@@ -341,8 +352,8 @@ def main(argv=None):
     )
     optimization.add_argument(
         "--bm16",
-        choices=("ordered", "atomic"),
-        help="small MoE at 4..128 tokens, ordered for scoring or synchronized atomic for diagnostics",
+        choices=("ordered", "reviewed", "atomic"),
+        help="small MoE at 4..128 tokens, ordered baseline, reviewed candidate or atomic diagnostic",
     )
     args = parser.parse_args(argv)
     task_name = "kimi_bm16" if args.bm16 else "kimi_moe"
@@ -350,7 +361,9 @@ def main(argv=None):
         parser.error(f"--moe-task requires a new directory named {task_name}")
     baseline = args.moe_task or args.atom_reference
     if baseline and args.bm16 == "atomic":
-        parser.error("use --bm16 ordered for scored tasks and ATOM references")
+        parser.error(
+            "use --bm16 ordered or reviewed for scored tasks and ATOM references"
+        )
     for path in (args.solution, baseline):
         if path is not None and (path.exists() or path.is_symlink()):
             parser.error(f"expected a new output directory: {path}")

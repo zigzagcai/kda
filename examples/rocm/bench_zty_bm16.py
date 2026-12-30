@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compare the trusted atomic and ordered zty_dev_moe BM16 exports."""
+"""Compare trusted atomic, ordered and optional agent BM16 exports."""
 
 import argparse
 import importlib.util
@@ -13,7 +13,7 @@ from pathlib import Path
 
 import bench_zty_moe as oracle
 import torch
-from bench_zty_xcd import _verify
+from bench_zty_xcd import _interleaved, _verify
 from export_zty import BM16_MODULE
 from kimi_bm16 import atom_cases as cases
 
@@ -21,6 +21,7 @@ from kda.harness import hip_timer, rocm
 
 ATOMIC = "356be9140169edeb6035261a49337fa46e695d18f946e5dbebfc1ee62def0d79"
 ORDERED = "c096dee11e77a7f12ab7dda568898658a5f98a0495a0d69de3b31c7ab327c151"
+REVIEWED = "5c8410f230fbc72ab35601b8ce76adaf31ff4e4b9055300d01bfc081eb9a6c85"
 
 
 def _load(name, path):
@@ -31,16 +32,20 @@ def _load(name, path):
     return module
 
 
-def _implementations(atomic, ordered):
+def _implementations(atomic, ordered, reviewed=None):
     _verify(atomic, ATOMIC)
     _verify(ordered, ORDERED)
+    sources = {"atomic": atomic, "ordered": ordered}
+    if reviewed is not None:
+        _verify(reviewed, REVIEWED)
+        sources["reviewed"] = reviewed
     functions, modules = {}, {}
     stem = Path(BM16_MODULE).stem
     if stem in sys.modules:
         raise ValueError("start this probe in a fresh process")
-    # Only the entry point and the GEMM2 module differ. Bind each entry
+    # Only the entry point and the BM16 module differ. Bind each entry
     # point to its own implementation and share the identical helpers.
-    for mode, directory in (("atomic", atomic), ("ordered", ordered)):
+    for mode, directory in sources.items():
         sys.path.insert(0, str(directory))
         try:
             mod = _load("bm16_" + mode, directory / BM16_MODULE)
@@ -51,6 +56,41 @@ def _implementations(atomic, ordered):
             sys.modules.pop(stem, None)
             sys.path.pop(0)
     return functions, modules
+
+
+def _review_keys(modules):
+    keys = {}
+    for name in ("sort_zero_init", "gemm1_inline", "gemm2_slots"):
+        factory = f"compile_kimi_mxfp4_{name}_bm16"
+        pair = [
+            getattr(modules[mode], factory)().manager_key
+            for mode in ("ordered", "reviewed")
+        ]
+        if not all(pair) or pair[0] == pair[1]:
+            raise ValueError(f"expected distinct FlyDSL JIT keys for {name}")
+        keys[name] = pair
+    return keys
+
+
+def _review_timing(functions, args, device, index, balanced):
+    """Include a second measurement of the same baseline to expose noise."""
+    modes = {
+        "ordered": functions["ordered"],
+        "repeat": functions["ordered"],
+        "reviewed": functions["reviewed"],
+    }
+    samples, medians = _interleaved(modes, args, device, index, balanced)
+    return {
+        "samples_ms": samples,
+        "median_ms": medians,
+        "ratios": {
+            name: {
+                mode: ms / medians[name][mode]
+                for mode, ms in medians["ordered"].items()
+            }
+            for name in ("repeat", "reviewed")
+        },
+    }
 
 
 def _same(actual, expected):
@@ -83,6 +123,9 @@ def _case(functions, modules, device, n, index, seed_base, replays):
     args, natural = cases.inputs(oracle, n, seed, device, balanced=balanced)
     x, _, _, ids, weights, _, _ = args
     original, graphs, outputs = {}, {}, {}
+    review = "reviewed" in functions
+    if review and index % 2:
+        functions["reviewed"](*args)
     for mode, run in functions.items():
         original[mode] = run(*args)
         graphs[mode] = torch.cuda.CUDAGraph()
@@ -95,6 +138,9 @@ def _case(functions, modules, device, n, index, seed_base, replays):
     if not all(keys) or keys[0] == keys[1]:
         raise ValueError("expected distinct BM16 GEMM2 keys")
     expected = original["ordered"]
+    if review:
+        _same(original["reviewed"], expected)
+        review_keys = _review_keys(modules)
     checks = {
         "random": oracle.check_reference(
             expected, cases.reference(oracle, args, natural)
@@ -106,27 +152,46 @@ def _case(functions, modules, device, n, index, seed_base, replays):
         graphs["ordered"].replay()
         graphs["atomic"].replay()
         _same(outputs["ordered"], expected)
+        if review:
+            graphs["reviewed"].replay()
+            _same(outputs["reviewed"], expected)
         error = torch.linalg.vector_norm(outputs["atomic"].float() - expected.float())
         drift.append((error / denominator).item())
     if not all(0 <= d <= 0.01 for d in drift):
         raise ValueError(f"excessive atomic drift: {drift}")
 
     saved = [t.clone() for t in (x, ids, weights)]
-    for label in ("random", "concentrated"):
+    labels = ["random", "concentrated"]
+    if review:
+        labels.append("spread")
+    for label in labels:
         if label == "concentrated":
             x.neg_()
             ids[:, 1:] = torch.arange(8, dtype=ids.dtype, device=device)
             weights[:, 1:] = weights[:, 1:].flip(1)
+        elif label == "spread":
+            ids[:, 1:] = (
+                torch.arange(n * 8, dtype=ids.dtype, device=device).view(n, 8) % 384
+            )
         graphs["ordered"].replay()
         fixed = outputs["ordered"]
         _same(fixed, _slot_sum(graphs["atomic"], outputs["atomic"], weights))
-        if label == "concentrated":
+        if review:
+            graphs["reviewed"].replay()
+            _same(outputs["reviewed"], fixed)
+            _same(functions["reviewed"](*args), fixed)
+        if label != "random":
             if torch.equal(fixed, expected):
                 raise ValueError("changed BM16 inputs had no effect")
             _same(fixed, functions["ordered"](*args))
             checks[label] = oracle.check_reference(
                 fixed, cases.reference(oracle, args, natural)
             )
+    if review:
+        for tensor, before in zip((x, ids, weights), saved, strict=True):
+            tensor.copy_(before.flip(0))
+        graphs["reviewed"].replay()
+        _same(outputs["reviewed"], expected.flip(0))
     x.zero_()
     for mode, graph in graphs.items():
         graph.replay()
@@ -138,9 +203,18 @@ def _case(functions, modules, device, n, index, seed_base, replays):
     graphs["ordered"].replay()
     _same(outputs["ordered"], expected)
     _same(functions["ordered"](*args), expected)
-    samples = {mode: [] for mode in functions}
+    extra = {}
+    if review:
+        graphs["reviewed"].replay()
+        _same(outputs["reviewed"], expected)
+        _same(functions["reviewed"](*args), expected)
+        extra = {
+            "review_keys": review_keys,
+            "paired": _review_timing(functions, args, device, index, balanced),
+        }
+    samples = {"atomic": [], "ordered": []}
     for trial in range(6):
-        order = list(functions)
+        order = list(samples)
         if (trial + index) % 2:
             order.reverse()
         for mode in order:
@@ -157,6 +231,7 @@ def _case(functions, modules, device, n, index, seed_base, replays):
                 )
             )
     return {
+        **extra,
         "tokens": n,
         "seed": seed,
         "balanced": balanced,
@@ -176,6 +251,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("atomic", type=Path)
     parser.add_argument("ordered", type=Path)
+    parser.add_argument(
+        "--reviewed", type=Path, help="also check the ordered agent edits"
+    )
     parser.add_argument("--index", type=int, default=0, choices=range(8))
     parser.add_argument("--seed-base", type=int, default=123401)
     parser.add_argument("--replays", type=int, default=16)
@@ -196,7 +274,11 @@ def main():
     ):
         parser.error("use the pinned zty_dev_moe worker on gfx950")
     print("MI355X", cards[0].pci_bus, props.gcnArchName, flush=True)
-    functions, modules = _implementations(args.atomic.resolve(), args.ordered.resolve())
+    functions, modules = _implementations(
+        args.atomic.resolve(),
+        args.ordered.resolve(),
+        args.reviewed.resolve() if args.reviewed else None,
+    )
     device = torch.device("cuda:0")
     results = []
     for n in cases.SIZES:
@@ -210,11 +292,14 @@ def main():
     report = {
         "atomic": ATOMIC,
         "ordered": ORDERED,
+        "replays": args.replays,
         "cases": results,
         "flydsl": version("flydsl"),
         "hip": torch.version.hip,
         "timer": hip_timer.NAME,
     }
+    if args.reviewed:
+        report["reviewed"] = REVIEWED
     with args.out.open("x") as stream:
         json.dump(report, stream, allow_nan=False, indent=2)
 

@@ -107,7 +107,10 @@ def _same(actual, expected):
         raise ValueError("MoE output differs from the synchronized baseline")
 
 
-def _timings(functions, args, device, index, balanced):
+def _interleaved(functions, args, device, index, balanced):
+    """Rotate the same inputs through all two- or three-way execution orders."""
+    if len(functions) not in (2, 3):
+        raise ValueError("expected two or three implementations")
     samples = {name: {"graph": [], "eager": []} for name in functions}
     permutations = tuple(itertools.permutations(functions))
     for trial in range(8 if len(functions) == 2 else 12):
@@ -135,6 +138,11 @@ def _timings(functions, args, device, index, balanced):
         }
         for name, group in samples.items()
     }
+    return samples, medians
+
+
+def _timings(functions, args, device, index, balanced):
+    samples, medians = _interleaved(functions, args, device, index, balanced)
     selected = "skip_padding" if "skip_padding" in functions else "xcd"
 
     def ratios(base):
