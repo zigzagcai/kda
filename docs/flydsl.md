@@ -320,10 +320,41 @@ Graph measurements use the HIP timer described above. Eager measurements
 record a single event interval around twelve calls after one warmup. Compare
 implementations within a column since the timing procedures differ.
 
+### Cache modifiers on the Kimi-K3.1-Pro reduction
+
+An ATOM lowering KDA run targeted the `launch_reduce_routes` launcher from
+a real TP8 prefill trace. The candidate changed the cache modifier of the
+128-bit buffer loads from 2 to 3 and of the stores from 0 to 3. The
+sequential FP32 additions, BF16 rounding, block size and grid stayed fixed.
+In the isolated evaluator the 16,384-token median fell from 328.326 to
+297.615 µs (1.104×). The 8,192-token guard fell from 163.942 to 149.471 µs
+(1.096×). Both input seeds and both execution orders improved.
+
+An independent eight-GPU repeat of the third run with the same seeds,
+shapes and compiler split passed all 544 bitwise checks. The standard
+0.2.2 KDA judge measured 1.298× in graph mode and 1.289× in eager mode
+over Triton. It rejected the deliberately misrounded candidate.
+
+| Tokens | FlyDSL | Graph, µs | Eager, µs | Over Triton, graph / eager | Over AITER, graph / eager |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 8192 | 0.2.2 | 164.062 | 154.583 | 1.338× / 1.088× | — |
+| 16384 | 0.2.2 | 314.893 | 303.816 | 1.230× / 1.098× | — |
+| 8192 | 0.6.0 | 163.931 | 156.483 | 1.348× / 1.096× | 1.360× / 1.116× |
+| 16384 | 0.6.0 | 311.323 | 302.775 | 1.239× / 1.103× | 1.251× / 1.121× |
+
+For a separate synthetic TP8 routed-expert shard including both A16W4
+projections, the graph ratios over AITER were 1.017× and 1.016× at 8192
+and 16384 tokens. The eager ratios were 1.020× and 1.008×. These tests
+exclude model communication, attention and request scheduling. They
+measure different amounts of work from both the 385-expert task and
+end-to-end generation.
+
 ### Reproducibility
 
 The reduction source SHA-256 for the third run was
 `1bdca435c2e993f6430c67be7ec4e508c18275b28edc493167ea3aee6e0be3c6`.
+The tuned reduction SHA-256 is
+`51aac417c4a2d3f043dc497fc8fe93dea7693539da6fe0c27e44a48774183eea`.
 
 The exported full implementation SHA-256 was
 `d51ab3a5a771a54c4bd72ec7965b142e7c0bcfc007587341df3378eb76dc7c75`.

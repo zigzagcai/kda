@@ -21,8 +21,8 @@ def reduce_routes(x: fx.Tensor, out: fx.Tensor):
     layout = fx.make_layout(8, 1)
     src = fx.logical_divide(fx.rocdl.make_buffer_tensor(x), layout)
     dst = fx.logical_divide(fx.rocdl.make_buffer_tensor(out), layout)
-    load = fx.make_copy_atom(fx.rocdl.BufferCopy128b(2), fx.BFloat16)
-    store = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.BFloat16)
+    load = fx.make_copy_atom(fx.rocdl.BufferCopy128b(3), fx.BFloat16)
+    store = fx.make_copy_atom(fx.rocdl.BufferCopy128b(3), fx.BFloat16)
     rows = [fx.make_rmem_tensor(8, fx.BFloat16) for _ in fx.range_constexpr(16)]
     for k in fx.range_constexpr(16):
         fx.copy_atom_call(load, fx.slice(src, (None, start + k * 448)), rows[k])
