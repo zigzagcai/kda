@@ -159,6 +159,41 @@ from eager results on 32 of 60 graph replays. Draining memory operations
 within a wave was insufficient. With the barrier, all 60 replays matched.
 The source checkout stays unchanged.
 
+## Compare full MoE in ATOM lowering
+
+Use `--atom-reference` to export a reference package from the same pinned
+Git objects as the native judge. This option selects full MoE. It can be
+used with `--tuned` or with your own subsequent edits to the solution.
+Choose two new, disjoint directories. Only the reference uses rewritten
+package-relative imports. This keeps helpers separate when both copies run
+in one Python process. The candidate has the same digest as a regular KDA
+export. Both directories retain the upstream license.
+
+```bash
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/atom-solution" --tuned \
+  --atom-reference "$WORK/atom-reference"
+```
+
+Follow the [ATOM lowering guide](https://github.com/carlushuang/ATOM-dev/blob/zhcai_atom_lowering_dev1230/atom/lowering/kda/README.md)
+to prepare a supervised, single-device serving image with this compiler.
+From the ATOM checkout, set `FLY_IMAGE` to that image and run the following.
+The host Python needs access to ATOM. The GPU image only needs the runtime
+dependencies of the exported kernels and PyTorch.
+
+```bash
+python3 -m atom.lowering kernel atom/lowering/kda/examples/zty_moe/request.json \
+  --out "$WORK/atom-runs" --kda "$KDA" --kda-python "$PY" --language flydsl \
+  --cases "$WORK/atom-reference" --solution "$WORK/atom-solution" \
+  --image "${FLY_IMAGE:?}"
+python3 -m atom.lowering recipe audit_kernel --standalone "$WORK"/atom-runs/*
+```
+
+ATOM tests the full synchronized FlyDSL baseline on two seeds with both
+the original routing distribution and normalized routed weights. The latter
+also uses flat contiguous views of the same E8M0 layout. The native KDA
+judge above adds the separate PyTorch comparison. Both workflows check all
+BF16 outputs against the synchronized baseline.
+
 ## Check all rows and graph input changes
 
 Run the [integration probe](../examples/rocm/bench_zty_moe.py) only on a
@@ -325,6 +360,18 @@ median of the 16 paired ratios. Graph replay sped up by 1.088× (range
 synthetic full-MoE measurements. They exclude attention, communication
 and serving overhead.
 
+The [ATOM adapter](https://github.com/carlushuang/ATOM-dev/commit/80365d2e30deb487a1ce41599fa8f3a73f6ce313)
+with KDA `54f503c` verified the same eight-file tuned submission on one
+MI355X. The first container scored it after a reference preflight. A fresh
+container reran the comparison. Each row uses the median of 12 paired HIP
+graph ratios over two seeds, with eight invocations per replay. Both runs
+passed bitwise checks and offline verification.
+
+| Measurement | Original routing | Normalized routing and flat scales |
+| --- | ---: | ---: |
+| KDA evaluation in ATOM | 1.087× | 1.099× |
+| Independent ATOM rerun | 1.078× | 1.094× |
+
 ### Kimi-K3.1-Pro reduction
 
 The separate Kimi-K3.1-Pro reduction passed the standard judge in both
@@ -416,7 +463,9 @@ The `--tuned` implementation SHA-256 was
 `2c27862d4a997ed68630ef78d14de824586c6a3413d1b8cf4db42805b1887ff4`.
 For both tuned judge runs the submission digest was
 `bb1553c8194de6ea2475c3011596adba9ea493cdc54b9db077876001e242579e`.
-The benchmark snapshots were
+The ATOM run verified that same digest with reference package
+`c5f33306a7b7fdffce3e34344e9563bd60867cbe8998bfb3c7e5a714a497f3e0`.
+The native KDA benchmark snapshots at `0872c4f` were
 `5f1b3473013e43d19532db71d54c2415ddd5ae5f23ff779add71ab5ce7607c48`
 for graph and
 `f9b698fc9eed3e0b32d6892934b1d235d71ea2b3f697b9f0c868f4b1ca51f396`
