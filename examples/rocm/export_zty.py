@@ -28,6 +28,10 @@ GEMM_FILES = {
     "kernels/fp8_gemm_utils.py": "5e46ffc4b11563f8b6a14ed580c7645e44e17acb1ef02421ff8bceacde1a052a",
 }
 SORT_MODULE = "kernels/moe_sorting_kernel.py"
+SORT_REVIEWED_SHA256 = {
+    SORT_MODULE: "d73db57d855b558a6353e02e5b0d0489da28961eb5d25cc51e917b1ae952b288",
+    "kernel.py": "fe5eb8204099ce1ad24a9e90fae6ec7b691e491d6402e387b3a1f32d1e7e03c0",
+}
 SORT_FILES = {
     "LICENSE": GEMM_FILES["LICENSE"],
     "kernels/__init__.py": GEMM_FILES["kernels/__init__.py"],
@@ -130,16 +134,31 @@ def _tune_gemm2(data: bytes) -> bytes:
     return head + start + body + end + tail
 
 
-def _reviewed(data: bytes, module: str, edits: str, expected: str) -> bytes:
-    """Replay the reviewed ATOM agent edits on one synchronized module."""
+def _replay(
+    blobs: dict[str, bytes], edits: str, expected: dict[str, str]
+) -> dict[str, bytes]:
+    """Apply the reviewed ATOM agent edits only to the allowed modules."""
+    result = blobs.copy()
     for edit in json.loads((ROOT / edits).read_bytes()):
+        module = edit["path"]
         old, new = edit["old"].encode(), edit["new"].encode()
-        if edit["path"] != module or data.count(old) != 1:
+        data = result.get(module, b"")
+        if (
+            module not in expected
+            or not old
+            or old not in data
+            or data.find(old) != data.rfind(old)
+        ):
             raise ValueError(f"Unexpected {module} edit target")
-        data = data.replace(old, new, 1)
-    if hashlib.sha256(data).hexdigest() != expected:
-        raise ValueError(f"Unexpected {module} module digest")
-    return data
+        result[module] = data.replace(old, new, 1)
+    for module, digest in expected.items():
+        if module not in result or hashlib.sha256(result[module]).hexdigest() != digest:
+            raise ValueError(f"Unexpected {module} module digest")
+    return result
+
+
+def _reviewed(data: bytes, module: str, edits: str, expected: str) -> bytes:
+    return _replay({module: data}, edits, {module: expected})[module]
 
 
 def _xcd_candidate(data: bytes, *, skip_padding=False) -> bytes:
@@ -392,12 +411,45 @@ def _sort_body(data: bytes, *, parallel: bool) -> bytes:
     return s.encode()
 
 
+def _bitmask_sort(original: bytes, host: bytes) -> tuple[bytes, bytes]:
+    """Use the pinned wave scan with a compact per-32-token bitmap."""
+    text = original.decode()
+    scan = _section(
+        text,
+        "# DPP constants for prefix sum",
+        "@flyc.jit\ndef _zero_moe_buf_grid_stride",
+        label="sort",
+    )
+    folder = ROOT / "zty_moe_sort"
+    template = (folder / "bitmask.py.in").read_text()
+    marker = "# The exporter inserts the pinned DPP and cross-wave scan here."
+    start = b"    mesh = e * n // 4\n"
+    if template.count(marker) != 1 or host.count(start) != 1:
+        raise ValueError("unexpected bitmask template")
+    notice = text[: text.index('"""MoE token sorting kernel')]
+    device = notice + template.replace(marker, "WARP_SIZE = 64\n" + scan.rstrip())
+    entry = (
+        host[: host.index(start)]
+        + (folder / "bitmask_host.py.in").read_bytes().split(b"\n\n", 1)[1]
+    )
+    compile(device, SORT_MODULE, "exec")
+    compile(entry, "kernel.py", "exec")
+    return device.encode(), entry
+
+
 def export_sort(checkout: Path, solution: Path, mode: str = "serial") -> None:
-    if mode not in ("serial", "parallel"):
-        raise ValueError("expected serial or parallel expert scan")
+    if mode not in ("serial", "parallel", "bitmask", "reviewed"):
+        raise ValueError("expected serial, parallel, bitmask or reviewed expert scan")
     blobs = _pinned(checkout, SORT_FILES)
-    blobs[SORT_MODULE] = _sort_body(blobs[SORT_MODULE], parallel=mode == "parallel")
     blobs["kernel.py"] = (ROOT / "zty_moe_sort/kernel.py").read_bytes()
+    if mode == "bitmask":
+        blobs[SORT_MODULE], blobs["kernel.py"] = _bitmask_sort(
+            blobs[SORT_MODULE], blobs["kernel.py"]
+        )
+    else:
+        blobs[SORT_MODULE] = _sort_body(blobs[SORT_MODULE], parallel=mode == "parallel")
+        if mode == "reviewed":
+            blobs = _replay(blobs, "zty_moe_sort_edits.json", SORT_REVIEWED_SHA256)
     _write(solution, blobs)
 
 
@@ -567,7 +619,7 @@ def main(argv=None):
     )
     optimization.add_argument(
         "--moe-sort",
-        choices=("serial", "parallel"),
+        choices=("serial", "parallel", "bitmask", "reviewed"),
         help="stable 32-row expert grouping for 385 or 896 experts",
     )
     args = parser.parse_args(argv)

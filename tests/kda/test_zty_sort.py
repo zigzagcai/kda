@@ -4,11 +4,13 @@
 """Check the zty large-prefill sorting contract on CPU."""
 
 import hashlib
+import json
 import runpy
 import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -116,7 +118,8 @@ def test_stable_argsort_against_explicit_token_buckets(routes, experts, pattern)
         assert a.dtype == b.dtype and torch.equal(a, b)
 
 
-def test_sort_launch_arguments_and_stream_cache(monkeypatch):
+@pytest.mark.parametrize("bitmask", [False, True])
+def test_sort_launch_arguments_and_stream_cache(monkeypatch, tmp_path, bitmask):
     torch = pytest.importorskip("torch")
     for name in ("flydsl", "flydsl.compiler", "kernels", "kernels.moe_sorting_kernel"):
         monkeypatch.setitem(sys.modules, name, ModuleType(name))
@@ -142,7 +145,15 @@ def test_sort_launch_arguments_and_stream_cache(monkeypatch):
         "get_device_properties",
         lambda dev: SimpleNamespace(gcnArchName="gfx950"),
     )
-    run = runpy.run_path(str(DEMO / "kernel.py"))["run"]
+    entry = DEMO / "kernel.py"
+    if bitmask:
+        device, source = EXPORT["_bitmask_sort"](_pinned_scan(), entry.read_bytes())
+        assert b"UniversalAtomicOr" in device and b"atomic_or(" not in device
+        assert b"from aiter" not in device and b"import aiter" not in device
+        assert device.count(b"test scan marker") == 1
+        entry = tmp_path / "kernel.py"
+        entry.write_bytes(source)
+    run = runpy.run_path(str(entry))["run"]
 
     def tensor(shape, dtype):
         return SimpleNamespace(
@@ -174,8 +185,12 @@ def test_sort_launch_arguments_and_stream_cache(monkeypatch):
             ids, weights = args(n, k)
             out = run(ids, weights)
             call = launches[-1]
-            assert call[0] is ids and call[2] is weights
+            assert call[0] is ids and call[1 if bitmask else 2] is weights
             assert all(a is b for a, b in zip(out, call[3:7], strict=True))
+            if bitmask:
+                assert len(call) == 8 and call[-1] is stream
+                assert builds[-1] == {"num_experts": e, "topk": k, "tokens": n}
+                continue
             mesh = e * n // 4
             assert call[9:] == (
                 n,
@@ -191,6 +206,113 @@ def test_sort_launch_arguments_and_stream_cache(monkeypatch):
             )
             assert builds[-1] == {"num_experts": e, "topk": k}
     assert len(launches) == 8 and len(builds) == 4
-    stream.cuda_stream += 1
+    last = launches[1]
+    stream = SimpleNamespace(cuda_stream=23)
     run(*args(8192, 16))
-    assert len(builds) == 5
+    assert len(builds) == (4 if bitmask else 5)
+    assert launches[-1][-1] is stream
+    if bitmask:
+        assert last[2] is not launches[-1][2]  # Fresh device workspace.
+
+
+def _pinned_scan():
+    return (
+        b'# Original notice\n"""MoE token sorting kernel"""\n'
+        b"# DPP constants for prefix sum\n# test scan marker\n"
+        b"@flyc.jit\ndef _zero_moe_buf_grid_stride(): pass\n"
+    )
+
+
+def test_bitmask_sort_preserves_upstream_notice_and_host_checks():
+    host = (DEMO / "kernel.py").read_bytes()
+    original = _pinned_scan()
+    device, entry = EXPORT["_bitmask_sort"](original, host)
+    assert device.startswith(b"# Original notice")
+    assert b"_zero_moe_buf_grid_stride" not in device
+    assert entry.startswith(host.split(b"    mesh =", 1)[0])
+    assert b"2 * (n // 32) * e + e" in entry
+    with pytest.raises(ValueError, match="sort section"):
+        EXPORT["_bitmask_sort"](original + original, host)
+    with pytest.raises(ValueError, match="bitmask template"):
+        EXPORT["_bitmask_sort"](original, host + host)
+
+
+def test_replay_multifile_sort_edits_and_reject_partial_or_ambiguous_changes(
+    tmp_path, monkeypatch
+):
+    edited = EXPORT["_replay"]
+    monkeypatch.setitem(edited.__globals__, "ROOT", tmp_path)
+    package = {"kernel.py": b"import old", "sort.py": b"aaa", "LICENSE": b"abc"}
+    result = {**package, "kernel.py": b"import new", "sort.py": b"fixed"}
+    expected = {
+        name: hashlib.sha256(result[name]).hexdigest()
+        for name in ("kernel.py", "sort.py")
+    }
+    path = tmp_path / "edits.json"
+    edits = [
+        {"path": "kernel.py", "old": "old", "new": "new"},
+        {"path": "sort.py", "old": "aaa", "new": "fixed"},
+    ]
+    path.write_text(json.dumps(edits))
+    assert edited(package, path.name, expected) == result
+    assert package["kernel.py"] == b"import old"
+    path.write_text(json.dumps(edits[:1]))
+    with pytest.raises(ValueError, match="digest"):
+        edited(package, path.name, expected)
+    for name, old in (("sort.py", "aa"), ("LICENSE", "abc"), ("kernel.py", "")):
+        path.write_text(json.dumps([{"path": name, "old": old, "new": "x"}]))
+        with pytest.raises(ValueError, match="edit target"):
+            edited(package, path.name, expected)
+
+
+@pytest.mark.parametrize("mode", ["parallel", "reviewed", "bitmask"])
+def test_bench_resolves_the_intended_sorter(mode, tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    monkeypatch.syspath_prepend(str(ROOT))
+    probe = runpy.run_path(str(ROOT / "bench_zty_sort.py"))
+    serial, other = tmp_path / "serial", tmp_path / mode
+    for root in (serial, other):
+        (root / "kernels").mkdir(parents=True)
+        (root / "kernels/__init__.py").write_text("")
+        (root / EXPORT["SORT_MODULE"]).write_text(
+            f"def _compile_moe_sorting_multiphase(): return {root.name!r}\n"
+        )
+        (root / "kernel.py").write_text(
+            "from kernels.moe_sorting_kernel import _compile_moe_sorting_multiphase\n"
+            "def run(): return _compile_moe_sorting_multiphase()\n"
+        )
+    with pytest.raises(ValueError, match="pinned export"):
+        probe["load"](serial, other, mode)
+    checks = []
+    monkeypatch.setitem(
+        probe["load"].__globals__, "_verify", lambda p, h: checks.append((p, h))
+    )
+    with patch.dict(sys.modules):
+        for key in list(sys.modules):
+            if key == "kernels" or key.startswith("kernels."):
+                del sys.modules[key]
+        modules = probe["load"](serial, other, mode)
+        assert checks == [(other, probe["DIGESTS"][mode]), (serial, probe["SERIAL"])]
+        assert modules["serial"].run() == "serial"
+        assert modules[mode].run() == mode
+        with pytest.raises(ValueError, match="fresh Python process"):
+            probe["load"](serial, other, mode)
+
+
+def test_bench_checks_signed_zero_and_unused_capacity(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.syspath_prepend(str(ROOT))
+    probe = runpy.run_path(str(ROOT / "bench_zty_sort.py"))
+    ids, weights = probe["stress"]((64, 16), 348, "cpu", "skewed")
+    assert torch.all(ids[:, -1] == 895)
+    assert torch.all(torch.signbit(weights[::3, -1]))
+    ref = probe["cases"].oracle(ids, weights)
+    n = ref[3][0].item()
+    got = tuple(x.clone() for x in ref)
+    got[0][-1] = 0
+    probe["check"]("aiter", got, ref, "control", n)
+    with pytest.raises(ValueError, match="output 0"):
+        probe["check"]("bitmask", got, ref, "unused capacity", n)
+    got[1][n - 64] = 0.0
+    with pytest.raises(ValueError, match="output 1"):
+        probe["check"]("aiter", got, ref, "signed zero", n)

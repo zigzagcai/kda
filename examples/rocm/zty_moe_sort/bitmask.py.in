@@ -1,0 +1,242 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Three launches for a stable 32-row sort using zty_dev_moe's wave scan."""
+
+import functools
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl.expr import gpu, range_constexpr
+from flydsl.expr import rocdl as fly_rocdl
+from flydsl.expr.typing import T
+
+# The exporter inserts the pinned DPP and cross-wave scan here.
+
+# 1024 padded experts, a total, alignment and up to eight wave partials.
+@fx.struct
+class _Local:
+    data: fx.Array[fx.Int32, 1040, 16]
+
+
+def _storage():
+    ptr = fx.SharedAllocator().allocate(_Local).peek().data.ptr
+    return ptr, ptr + fx.Int64(1028)
+
+
+def _lds_load_raw(ptr, idx):
+    return fx.ptr_load(ptr + fx.Int64(idx))
+
+
+def _lds_store_raw(ptr, val, idx):
+    fx.ptr_store(val, ptr + fx.Int64(idx))
+
+
+def _insert_bit(mask, expert, bit):
+    atom = fx.make_copy_atom(
+        fx.UniversalAtomicOr(fx.Int32, syncscope=fx.rocdl.SyncScope.Workgroup),
+        fx.Int32,
+    )
+    src = fx.make_rmem_tensor(1, fx.Int32)
+    src.fill(bit)
+    dest = fx.make_view(mask + fx.Int64(expert), fx.make_layout(1, 1))
+    fx.copy_atom_call(atom, src, dest)
+
+
+def _load(ptr, offset):
+    return fx.ptr_load(ptr + fx.Int64(offset))
+
+
+def _store(val, ptr, offset):
+    fx.ptr_store(val, ptr + fx.Int64(offset))
+
+
+def _prefix_word(expert, group, experts, span):
+    # Prefix layout [groups // 32, experts, 32] follows the mask array.
+    tile = group // fx.Int32(32)
+    return (
+        fx.Int32(span)
+        + (tile * fx.Int32(experts) + expert) * fx.Int32(32)
+        + group % fx.Int32(32)
+    )
+
+
+@functools.lru_cache(maxsize=8)
+def _compile_moe_sorting_multiphase(*, num_experts, topk, tokens):
+    E = num_experts
+    K = topk
+    G = tokens // 32
+    BLOCK = 512
+    ROWS = tokens * K + 32 * E
+    SPAN = E * G
+    BASE = 2 * SPAN
+    EXPERTS = 1024
+    if (E, K) not in ((385, 9), (896, 16)) or tokens not in (8192, 16384):
+        raise ValueError("expected the prefill sort layout")
+
+    # One workgroup per 32 tokens. Every (expert, token) pair is unique.
+    # The slot remains available in ids, only membership needs to be stored.
+    @flyc.kernel(name=f"zty_masks_e{E}_g{G}", known_block_size=[BLOCK, 1, 1])
+    def make_masks(ids: fx.Tensor, workspace: fx.Tensor):
+        group = gpu.block_idx.x
+        tid = gpu.thread_idx.x
+        zero = fx.Int32(0)
+        ids_r = fx.get_iter(ids)
+        ws_r = fx.get_iter(workspace)
+        masks, _ = _storage()
+        valid = tid < fx.Int32(32 * K)
+        index = group * fx.Int32(32 * K) + tid
+        e = _load(ids_r, valid.select(index, zero))
+        for j in range_constexpr((E + BLOCK - 1) // BLOCK):
+            _lds_store_raw(masks, zero, tid + fx.Int32(j * BLOCK))
+        gpu.barrier()
+        if valid & (e >= zero) & (e < fx.Int32(E)):
+            _insert_bit(masks, e, fx.Int32(1) << (tid // fx.Int32(K)))
+        gpu.barrier()
+        for j in range_constexpr((E + BLOCK - 1) // BLOCK):
+            row = tid + fx.Int32(j * BLOCK)
+            word = _lds_load_raw(masks, row)
+            if row < fx.Int32(E):
+                _store(word, ws_r, group * fx.Int32(E) + row)
+
+    # One workgroup per expert. Write the number of preceding picks in
+    # groups of 32 columns, so adjacent lanes write contiguous words.
+    @flyc.kernel(name=f"zty_mask_counts_e{E}_g{G}", known_block_size=[G, 1, 1])
+    def count_masks(workspace: fx.Tensor):
+        expert = gpu.block_idx.x
+        tid = gpu.thread_idx.x
+        ws_r = fx.get_iter(workspace)
+        _, scratch = _storage()
+        ptr = tid * fx.Int32(E) + expert
+        mask = _load(ws_r, ptr)
+        num = fx.Int32(fx.math.ctpop(mask))
+        _, count = _allwave_inclusive_prefix_sum(
+            num, tid % WARP_SIZE, tid // WARP_SIZE, scratch, G // WARP_SIZE, WARP_SIZE
+        )
+        _store(
+            count - num,
+            ws_r,
+            _prefix_word(expert, tid, E, SPAN),
+        )
+        if tid == fx.Int32(G - 1):
+            _store(count, ws_r, fx.Int32(BASE) + expert)
+
+    # Each 32-token workgroup reconstructs all expert bases with one
+    # scan of 512 pairs. The rank within an expert is the sum of the
+    # earlier groups and the popcount of lower bits in this group.
+    @flyc.kernel(name=f"zty_mask_scatter_e{E}_g{G}", known_block_size=[BLOCK, 1, 1])
+    def scatter_masks(
+        ids: fx.Tensor,
+        weights: fx.Tensor,
+        workspace: fx.Tensor,
+        packed: fx.Tensor,
+        values: fx.Tensor,
+        tiles: fx.Tensor,
+        counts: fx.Tensor,
+    ):
+        group = gpu.block_idx.x
+        tid = gpu.thread_idx.x
+        zero = fx.Int32(0)
+        one = fx.Int32(1)
+        ids_r = fx.get_iter(ids)
+        weights_r = fx.get_iter(weights)
+        ws_r = fx.get_iter(workspace)
+        packed_r = fx.get_iter(packed)
+        values_r = fx.get_iter(values)
+        tiles_r = fx.get_iter(tiles)
+        counts_r = fx.get_iter(counts)
+        starts, scratch = _storage()
+        valid = tid < fx.Int32(32 * K)
+        index = group * fx.Int32(32 * K) + tid
+        raw = _load(ids_r, valid.select(index, zero))
+        weight = _load(weights_r, valid.select(index, zero))
+        live = valid & (raw >= zero) & (raw < fx.Int32(E))
+        expert = live.select(raw, zero)
+        ptr = group * fx.Int32(E) + expert
+        mask = _load(ws_r, ptr)
+        before = _load(
+            ws_r,
+            _prefix_word(expert, group, E, SPAN),
+        )
+        a = tid * fx.Int32(2)
+        b = a + one
+        ok_a = a < fx.Int32(E)
+        ok_b = b < fx.Int32(E)
+        size_a = _load(ws_r, fx.Int32(BASE) + ok_a.select(a, zero))
+        size_b = _load(ws_r, fx.Int32(BASE) + ok_b.select(b, zero))
+        pa = ok_a.select((size_a + fx.Int32(31)) & fx.Int32(-32), zero)
+        pb = ok_b.select((size_b + fx.Int32(31)) & fx.Int32(-32), zero)
+        _, end = _allwave_inclusive_prefix_sum(
+            pa + pb,
+            tid % WARP_SIZE,
+            tid // WARP_SIZE,
+            scratch,
+            BLOCK // WARP_SIZE,
+            WARP_SIZE,
+        )
+        _lds_store_raw(starts, end - pb - pa, a)
+        _lds_store_raw(starts, end - pb, b)
+        if tid == fx.Int32(BLOCK - 1):
+            _lds_store_raw(starts, end, fx.Int32(EXPERTS))
+        gpu.barrier()
+        rank = tid // fx.Int32(K)
+        lower = (fx.Int32(1) << valid.select(rank, zero)) - one
+        position = (
+            _lds_load_raw(starts, expert)
+            + before
+            + fx.Int32(fx.math.ctpop(mask & lower))
+        )
+        token = group * fx.Int32(32) + rank
+        if live:
+            code = (tid % fx.Int32(K) << fx.Int32(24)) | token
+            _store(code, packed_r, position)
+            _store(weight, values_r, position)
+
+        # Distribute the unused output tail over all workgroups. Each
+        # expert belongs to exactly one workgroup for padding and tile
+        # IDs. An expert has at most 16384 / 32 = 512 tiles.
+        sentinel = fx.Int32((K << 24) | tokens)
+        total = _lds_load_raw(starts, fx.Int32(EXPERTS))
+        if (tid == zero) & (group == zero):
+            _store(total, counts_r, zero)
+            _store(fx.Int32(tokens), counts_r, one)
+        tail = group * fx.Int32(BLOCK) + tid
+        if total + tail < fx.Int32(ROWS):
+            _store(sentinel, packed_r, total + tail)
+            _store(fx.Float32(0.0), values_r, total + tail)
+        tile_end = (total >> fx.Int32(5)) + tail
+        if tile_end < fx.Int32(ROWS // 32):
+            _store(fx.Int32(-1), tiles_r, tile_end)
+
+        for j in range_constexpr((E + G - 1) // G):
+            row = group + fx.Int32(j * G)
+            if row < fx.Int32(E):
+                start = _lds_load_raw(starts, row)
+                limit = _lds_load_raw(starts, row + one)
+                size = _load(ws_r, fx.Int32(BASE) + row)
+                if start + size + tid < limit:
+                    _store(sentinel, packed_r, start + size + tid)
+                    _store(fx.Float32(0.0), values_r, start + size + tid)
+                if start + tid * fx.Int32(32) < limit:
+                    _store(row, tiles_r, (start >> fx.Int32(5)) + tid)
+
+    @flyc.jit
+    def launch_masks(
+        ids: fx.Tensor,
+        weights: fx.Tensor,
+        workspace: fx.Tensor,
+        packed: fx.Tensor,
+        values: fx.Tensor,
+        tiles: fx.Tensor,
+        counts: fx.Tensor,
+        stream: fx.Stream,
+    ):
+        make_masks(ids, workspace).launch(
+            grid=(G, 1, 1), block=(BLOCK, 1, 1), stream=stream
+        )
+        count_masks(workspace).launch(grid=(E, 1, 1), block=(G, 1, 1), stream=stream)
+        scatter_masks(ids, weights, workspace, packed, values, tiles, counts).launch(
+            grid=(G, 1, 1), block=(BLOCK, 1, 1), stream=stream
+        )
+
+    return launch_masks

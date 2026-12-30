@@ -1,0 +1,62 @@
+[
+  {
+    "new": "            # For E > K4_BLOCK: second parallel scan chunk (E <= 2 * K4_BLOCK)\n            if E > K4_BLOCK:\n                idx2 = tid + fx.Int32(K4_BLOCK + 1)\n                ok2 = idx2 < fx.Int32(E + 1)\n                val2 = _lds_load_raw(cumsum_mr, ok2.select(idx2, c_zero))\n                val2 = ok2.select(val2, c_zero)\n                _v2, incl2 = _allwave_inclusive_prefix_sum(val2, lane, wave, scatter_mr, K4_NUM_WAVES, WARP_SIZE)\n                total2 = c_zero\n                for _w in range_constexpr(K4_NUM_WAVES):\n                    total2 = total2 + _lds_load_raw(scatter_mr, fx.Int32(_w))\n                if idx2 < fx.Int32(E + 1):\n                    _lds_store_raw(cumsum_mr, incl2 + total_padded, idx2)\n                gpu.barrier()\n                total_padded = total_padded + total2",
+    "old": "            # For E > K4_BLOCK: thread 0 serially extends the prefix sum\n            if E > K4_BLOCK:\n                if tid == c_zero:\n                    total_padded = _extend_prefix_sum_serial(cumsum_mr, K4_BLOCK, E, _lds_load_raw, _lds_store_raw)\n                gpu.barrier()\n                total_padded = _lds_load_raw(cumsum_mr, c_E)",
+    "path": "kernels/moe_sorting_kernel.py"
+  },
+  {
+    "new": "                c_oob_idx,\n            )\n\n            # Tail beyond the padded count: sentinel ids, zero weights, -1 tiles.\n            rows_total = i32_tokens * c_topk + fx.Int32(unit_size * E)\n            tail_slot = total_padded + bid * c_unit + tid\n            tail_ok = (tid < c_unit) & (tail_slot < rows_total)\n            tail_idx = tail_ok.select(tail_slot, c_oob_idx)\n            buffer_ops.buffer_store(c_sentinel | i32_tokens, sorted_ids_rsrc, tail_idx)\n            buffer_ops.buffer_store(c_zero, sorted_w_rsrc, tail_idx)\n            tail_tile = total_padded // c_unit + bid\n            tile_ok = (tid == c_zero) & (tail_tile < rows_total // c_unit)\n            buffer_ops.buffer_store(fx.Int32(-1), sorted_e_rsrc, tile_ok.select(tail_tile, c_oob_idx))\n\n    @flyc.jit\n    def launch_4k_fused(",
+    "old": "                c_oob_idx,\n            )\n\n    @flyc.jit\n    def launch_4k_fused(",
+    "path": "kernels/moe_sorting_kernel.py"
+  },
+  {
+    "new": "        # The workspace mesh is persistent and restored to zero by p23.\n",
+    "old": "        l1 = clear_workspace_kernel(workspace, i32_ws_total)\n        l1.launch(grid=(n_grid_k1, 1, 1), block=(K1_BLOCK, 1, 1), stream=stream)\n",
+    "path": "kernels/moe_sorting_kernel.py"
+  },
+  {
+    "new": "    out = ids.new_empty(rows)\n    values = weights.new_empty(rows)\n    blocks = ids.new_empty(rows // 32)\n    key = (dev.index, torch.cuda.current_stream(dev).cuda_stream, n, k)\n    cache = getattr(_local, \"handles\", None)\n    if cache is None:\n        cache = _local.handles = {}\n    entry = cache.get(key)\n    # Persistent mesh: zeroed once, then restored to zero by the final kernel.\n    ws = entry[1] if entry is not None else ids.new_zeros(size)",
+    "old": "    ws = ids.new_empty(size)\n    out = ids.new_full((rows,), (k << 24) | n)\n    values = weights.new_zeros(rows)\n    blocks = ids.new_full((rows // 32,), -1)",
+    "path": "kernel.py"
+  },
+  {
+    "new": "    if entry is None:",
+    "old": "    key = (dev.index, stream.cuda_stream, n, k)\n    cache = getattr(_local, \"handles\", None)\n    if cache is None:\n        cache = _local.handles = {}\n    if key not in cache:",
+    "path": "kernel.py"
+  },
+  {
+    "new": "        cache[key] = (flyc.compile(launcher, *args), ws)\n    else:\n        entry[0](*args)",
+    "old": "        cache[key] = flyc.compile(launcher, *args)\n    else:\n        cache[key](*args)",
+    "path": "kernel.py"
+  },
+  {
+    "new": "        launcher = _compile_moe_sorting_multiphase(num_experts=e, topk=k, tokens=n)",
+    "old": "        launcher = _compile_moe_sorting_multiphase(num_experts=e, topk=k)",
+    "path": "kernel.py"
+  },
+  {
+    "new": "    unit_size: int = UNIT_SIZE,\n    has_mask: bool = False,\n    tokens: int = 16384,\n):",
+    "old": "    unit_size: int = UNIT_SIZE,\n    has_mask: bool = False,\n):",
+    "path": "kernels/moe_sorting_kernel.py"
+  },
+  {
+    "new": "    # i32 mesh words (4 tokens each) per thread per iteration; one pass for 512 threads.\n    P23_WPT = 8 if tokens > 8192 else 4\n\n    @flyc.jit\n    def _p23_scatter_mesh_wide(\n        tid,\n        scatter_mr,\n        ws_rsrc,\n        weights_rsrc,\n        sorted_ids_rsrc,\n        sorted_w_rsrc,\n        my_expert,\n        my_start,\n        my_end,\n        i32_mesh_stride,\n        c_topk,\n        K4_BLOCK,\n    ):\n        \"\"\"Read 4*P23_WPT mesh bytes per thread, one block scan, then scatter in token order.\"\"\"\n        lane = tid % WARP_SIZE\n        wave = tid // WARP_SIZE\n        K4_NUM_WAVES = K4_BLOCK // WARP_SIZE\n        WORDS_PER_ITER = K4_BLOCK * P23_WPT\n        c_zero, c_one = fx.Int32(0), fx.Int32(1)\n        c_ff, c_oob_idx = fx.Int32(0xFF), fx.Int32(0x7FFFFFFF)\n        i32_words_per_row = i32_mesh_stride >> fx.Int32(2)\n        n_mesh_iters = (my_start != my_end).select(\n            (i32_words_per_row + fx.Int32(WORDS_PER_ITER - 1)) // fx.Int32(WORDS_PER_ITER), c_zero\n        )\n        mesh_row_i32_base = (my_expert * i32_mesh_stride) >> fx.Int32(2)\n        for _si, state in range(\n            fx.Index(0), ArithValue(n_mesh_iters).index_cast(T.index), fx.Index(1), init=[my_start]\n        ):\n            position = state[0]\n            word_base = fx.Int32(_si) * fx.Int32(WORDS_PER_ITER) + tid * fx.Int32(P23_WPT)\n            words = []\n            for _v in range_constexpr(P23_WPT // 4):\n                wb = word_base + fx.Int32(_v * 4)\n                vvalid = wb < i32_words_per_row\n                vec4 = buffer_ops.buffer_load(\n                    ws_rsrc, mesh_row_i32_base + vvalid.select(wb, c_zero), vec_width=4, dtype=T.i32\n                )\n                for _wi in range_constexpr(4):\n                    wv = vvalid.select(Vec(vec4)[_wi], c_zero)\n                    words.append(wv)\n                    # Restore the persistent mesh to zero for the next call.\n                    buffer_ops.buffer_store(\n                        c_zero,\n                        ws_rsrc,\n                        (wv != c_zero).select(mesh_row_i32_base + wb + fx.Int32(_wi), c_oob_idx),\n                    )\n            hits = []\n            xs = []\n            my_cnt = c_zero\n            for _wi in range_constexpr(P23_WPT):\n                for _b in range_constexpr(4):\n                    xb = (words[_wi] >> fx.Int32(8 * _b)) & c_ff\n                    hb = xb != c_zero\n                    hits.append(hb)\n                    xs.append(xb)\n                    my_cnt = my_cnt + hb.select(c_one, c_zero)\n            my_pre_scan = my_cnt\n            my_cnt, my_cnt_inclusive = _allwave_inclusive_prefix_sum(\n                my_cnt, lane, wave, scatter_mr, K4_NUM_WAVES, WARP_SIZE\n            )\n            wave_offset = my_cnt_inclusive - my_cnt\n            batch_total = c_zero\n            for _w in range_constexpr(K4_NUM_WAVES):\n                batch_total = batch_total + _lds_load_raw(scatter_mr, fx.Int32(_w))\n            gpu.barrier()\n            pos = position + my_cnt - my_pre_scan + wave_offset\n            base_tok = word_base * fx.Int32(4)\n            w_vals = []\n            dsts = []\n            pids = []\n            for _j in range_constexpr(P23_WPT * 4):\n                hj = hits[_j]\n                slot_j = hj.select(xs[_j] - c_one, c_zero)\n                tok_j = base_tok + fx.Int32(_j)\n                w_vals.append(\n                    buffer_ops.buffer_load(\n                        weights_rsrc, hj.select(tok_j * c_topk + slot_j, c_zero), vec_width=1, dtype=T.i32\n                    )\n                )\n                pids.append((slot_j << fx.Int32(24)) | tok_j)\n                dsts.append(hj.select(pos, c_oob_idx))\n                pos = pos + hj.select(c_one, c_zero)\n            for _j in range_constexpr(P23_WPT * 4):\n                buffer_ops.buffer_store(pids[_j], sorted_ids_rsrc, dsts[_j])\n                buffer_ops.buffer_store(w_vals[_j], sorted_w_rsrc, dsts[_j])\n            pos_next = position + batch_total\n            results = yield [pos_next]\n        return results\n\n    # --- K1: ClearWorkspace kernel -------------------------------------------\n",
+    "old": "    # --- K1: ClearWorkspace kernel -------------------------------------------\n",
+    "path": "kernels/moe_sorting_kernel.py"
+  },
+  {
+    "new": "            scatter_end_pos_t0 = _p23_scatter_mesh_wide(\n                tid,\n                scatter_mr,\n                ws_rsrc,\n                weights_rsrc,\n                sorted_ids_rsrc,\n                sorted_w_rsrc,\n                my_expert,\n                my_start,\n                my_end,\n                i32_mesh_stride,\n                c_topk,\n                K4_BLOCK,\n            )",
+    "old": "            scatter_end_pos_t0 = _p23_scatter_mesh(\n                tid,\n                scatter_mr,\n                ws_rsrc,\n                weights_rsrc,\n                sorted_ids_rsrc,\n                sorted_w_rsrc,\n                mask_rsrc,\n                my_expert,\n                my_start,\n                my_end,\n                i32_mesh_stride,\n                c_topk,\n                K4_BLOCK,\n                has_mask,\n            )",
+    "path": "kernels/moe_sorting_kernel.py"
+  },
+  {
+    "new": "    K3_BLOCK = 512\n",
+    "old": "    K3_BLOCK = 256\n",
+    "path": "kernels/moe_sorting_kernel.py"
+  },
+  {
+    "new": "    @flyc.kernel(known_block_size=[K3_BLOCK, 1, 1])\n    def p1_count_kernel(",
+    "old": "    @flyc.kernel\n    def p1_count_kernel(",
+    "path": "kernels/moe_sorting_kernel.py"
+  }
+]

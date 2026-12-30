@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+    ws = ids.new_empty(2 * (n // 32) * e + e)
+    out = ids.new_empty(rows)
+    values = weights.new_empty(rows)
+    blocks = ids.new_empty(rows // 32)
+    counts = ids.new_empty(2)
+    stream = torch.cuda.current_stream(dev)
+    args = ids, weights, ws, out, values, blocks, counts, stream
+    # Both compiler versions launch once when compiling live buffers.
+    # Keep at most one handle per thread, device and shape.
+    key = (dev.index, n, k)
+    cache = getattr(_local, "handles", None)
+    if cache is None:
+        cache = _local.handles = {}
+    if key not in cache:
+        if torch.cuda.get_device_properties(dev).gcnArchName.split(":")[0] != "gfx950":
+            raise ValueError("expected gfx950")
+        launcher = _compile_moe_sorting_multiphase(num_experts=e, topk=k, tokens=n)
+        cache[key] = flyc.compile(launcher, *args)
+    else:
+        cache[key](*args)
+    return out, values, blocks, counts
