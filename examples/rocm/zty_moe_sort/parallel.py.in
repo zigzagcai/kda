@@ -1,0 +1,15 @@
+            # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+            # SPDX-License-Identifier: Apache-2.0
+            # KDA modification. A second 512-lane scan handles the 384
+            # remaining experts. Read the first total before reusing scratch.
+            if E > K4_BLOCK:
+                extra = tid + fx.Int32(K4_BLOCK + 1)
+                valid_extra = extra <= c_E
+                tail = _lds_load_raw(cumsum_mr, valid_extra.select(extra, c_zero))
+                _, scanned = _allwave_inclusive_prefix_sum(
+                    tail, lane, wave, scatter_mr, K4_NUM_WAVES, WARP_SIZE
+                )
+                if valid_extra:
+                    _lds_store_raw(cumsum_mr, total_padded + scanned, extra)
+                gpu.barrier()
+                total_padded = _lds_load_raw(cumsum_mr, c_E)

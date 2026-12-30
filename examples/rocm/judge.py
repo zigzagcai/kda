@@ -41,6 +41,7 @@ def main() -> int:
             "kimi_moe",
             "kimi_bm16",
             "zty_fp4_gemm",
+            "zty_moe_sort",
             "kimi_k31_reduce",
             "kimi_k31_moe",
         ),
@@ -60,7 +61,7 @@ def main() -> int:
     parser.add_argument("--solution", type=Path)
     parser.add_argument("--mode", choices=("cuda_graph", "eager"), default="cuda_graph")
     args = parser.parse_args()
-    zty_tasks = {"kimi_moe", "kimi_bm16", "zty_fp4_gemm"}
+    zty_tasks = {"kimi_moe", "kimi_bm16", "zty_fp4_gemm", "zty_moe_sort"}
     if args.task in zty_tasks | {"kimi_mxfp4", "kimi_k31_moe"}:
         if not args.solution or args.language == "triton":
             parser.error(f"{args.task} needs a FlyDSL --solution (see docs/flydsl.md)")
@@ -72,7 +73,7 @@ def main() -> int:
         args.solution = args.solution or ROOT / "kimi_k31_solution"
     if (args.task in zty_tasks) != bool(args.zty_checkout):
         parser.error(
-            "specify --zty-checkout exactly for kimi_moe, kimi_bm16 or zty_fp4_gemm"
+            "specify --zty-checkout exactly for " + ", ".join(sorted(zty_tasks))
         )
     os.environ.setdefault("KDA_GPU_BACKEND", "rocm")
     if not rocm.enabled() or not rocm.visible_devices():

@@ -27,6 +27,12 @@ GEMM_FILES = {
     GEMM_MODULE: "b031da1d958e5c279a7dfea1a8f3263eaddc1700c0bfd218ebc26f4a6ab57f64",
     "kernels/fp8_gemm_utils.py": "5e46ffc4b11563f8b6a14ed580c7645e44e17acb1ef02421ff8bceacde1a052a",
 }
+SORT_MODULE = "kernels/moe_sorting_kernel.py"
+SORT_FILES = {
+    "LICENSE": GEMM_FILES["LICENSE"],
+    "kernels/__init__.py": GEMM_FILES["kernels/__init__.py"],
+    SORT_MODULE: "c640f2395c604912a22fb5a8429735001d794486ba932c5619ac37d2e63e1fcf",
+}
 BM16_MODULE = "kimi_fp4_moe_small_bm16.py"
 BM16_HELPERS = "kimi_fp4_moe_16384_opt.py"
 BM16_REVIEWED_SHA256 = (
@@ -145,14 +151,14 @@ def _xcd_candidate(data: bytes, *, skip_padding=False) -> bytes:
     return _reviewed(data, MOE_MODULE, edits, expected)
 
 
-def _section(source: str, start: str, end: str) -> str:
+def _section(source: str, start: str, end: str, *, label: str = "BM16") -> str:
     """Refuse to splice a different revision or an ambiguous region."""
     if (
         source.count(start) != 1
         or source.count(end) != 1
         or source.index(start) >= source.index(end)
     ):
-        raise ValueError(f"unexpected zty BM16 section {start!r}")
+        raise ValueError(f"unexpected zty {label} section {start!r}")
     return source[source.index(start) : source.index(end)]
 
 
@@ -246,18 +252,31 @@ def _protect_first_b1(data: bytes) -> bytes:
     )
 
 
-def export_gemm(checkout: Path, solution: Path, mode: str = "static") -> None:
-    """Export the dense kernel with the B1 wait fixed on both sides."""
-    if mode not in ("static", "runtime", "reviewed"):
-        raise ValueError("expected static, runtime or reviewed GEMM")
+def _pinned(checkout: Path, files: dict[str, str]) -> dict[str, bytes]:
     blobs = {}
-    for name, digest in GEMM_FILES.items():
+    for name, digest in files.items():
         data = subprocess.check_output(
             ["git", "-C", str(checkout), "cat-file", "blob", f"{REVISION}:{name}"]
         )
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"unexpected zty_dev_moe blob for {name}")
         blobs[name] = data
+    return blobs
+
+
+def _write(solution: Path, blobs: dict[str, bytes]) -> None:
+    solution.mkdir(parents=True)
+    for name, data in blobs.items():
+        path = solution / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
+def export_gemm(checkout: Path, solution: Path, mode: str = "static") -> None:
+    """Export the dense kernel with the B1 wait fixed on both sides."""
+    if mode not in ("static", "runtime", "reviewed"):
+        raise ValueError("expected static, runtime or reviewed GEMM")
+    blobs = _pinned(checkout, GEMM_FILES)
     blobs[GEMM_MODULE] = _protect_first_b1(blobs[GEMM_MODULE])
     if mode == "reviewed":
         blobs[GEMM_MODULE] = _reviewed(
@@ -272,11 +291,114 @@ def export_gemm(checkout: Path, solution: Path, mode: str = "static") -> None:
             raise ValueError("expected one four-wave specialization setting")
         entry = entry.replace(b"STATIC_MN = True", b"STATIC_MN = False")
     blobs["kernel.py"] = entry
-    solution.mkdir(parents=True)
-    for name, data in blobs.items():
-        path = solution / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+    _write(solution, blobs)
+
+
+def _sort_body(data: bytes, *, parallel: bool) -> bytes:
+    """Keep the four-launch path and its helpers, without EP or buffer clearing."""
+    s = data.decode()
+
+    def replace(start: str, end: str, text: str = "") -> None:
+        nonlocal s
+        s = s.replace(_section(s, start, end, label="sort"), text, 1)
+
+    # Preserve upstream notices and keep only the large-T non-EP path.
+    replace(
+        '"""MoE token sorting kernel',
+        "import functools",
+        '"""KDA adaptation of zty_dev_moe unmasked prefill sorting on gfx950."""\n\n',
+    )
+    replace("from kernels.kernels_common", "BLOCK_SIZE = 256")
+    s = s.replace("WARP_SIZE = get_warp_size()", "WARP_SIZE = 64")
+    replace("@flyc.jit\ndef _zero_moe_buf_grid_stride", "def _extend_prefix_sum_serial")
+    replace(
+        "@flyc.jit\ndef _write_expert_id_blocks", "@flyc.jit\ndef _fill_sentinel_slots"
+    )
+    replace("# AOT-compiled dispatch caches", "# FlyDSL GPU kernels — multiphase path")
+    s = s[: s.index("    return launch_clear_ws,")] + "    return launch_4k_fused\n"
+    replace(
+        '    """Compile the multiphase MoE sorting kernels',
+        "    arch = get_hip_arch()",
+        '    """Clear, scatter, count and group picks for a 32-row non-EP GEMM."""\n',
+    )
+    replace(
+        "    @flyc.jit\n    def _extend_local_idx_for_extra_experts",
+        "    @flyc.jit\n    def _p23_scatter_mesh",
+        "    if has_mask or E not in (385, 896) or unit_size != 32:\n        raise ValueError('unsupported sorting layout')\n\n",
+    )
+    replace("    @flyc.jit\n    def launch_clear_ws(", "    # --- K2:")
+    replace("    @flyc.jit\n    def launch_p1(", "    # --- K4:")
+    replace(
+        "    @flyc.jit\n    def launch_p23(", "    @flyc.jit\n    def launch_4k_fused("
+    )
+    replace(
+        "        is_zero_block = bid >= c_E",
+        "        # ================ PARALLEL PREFIX-SUM",
+    )
+    # Keep invalid IDs out of the workspace even for a malformed caller.
+    replace(
+        "            if valid:\n                buffer_ops.buffer_store(val_i8",
+        "    # --- K3:",
+        "            if valid & (eid >= c_zero) & (eid < fx.Int32(E)):\n"
+        "                buffer_ops.buffer_store(val_i8, ws_rsrc, byte_offset, offset_is_bytes=True)\n\n",
+    )
+    s = s.replace(
+        "valid.select(gid, c_zero)", "valid.select(gid, fx.Int32(0x7FFFFFFF))"
+    )
+    replace(
+        "            # EP: load this thread's own mask",
+        "            for _chunk in range_constexpr(0, E, K4_BLOCK):",
+    )
+    replace(
+        "                if has_mask:\n                    chunk_mask",
+        "                raw_store_idx = expert_idx + c_one",
+    )
+    # With no EP remapping the block ID already is the local expert.
+    # Do not overwrite the scanned counts while other waves read them.
+    replace(
+        "            # Hoist before if/else:",
+        "            # Block 0, thread 0 writes num_valid_ids",
+    )
+    replace(
+        "            # Step 3: Write sorted_expert_ids",
+        "            # Step 4: Mesh-based scatter",
+        "            # At most 16384 / 32 tiles per expert and 512 threads.\n"
+        "            sorted_e_rsrc = buffer_ops.create_buffer_resource(sorted_expert_ids, max_size=True)\n"
+        "            tile = my_start // c_unit + tid\n"
+        "            target = (tile < my_end // c_unit).select(tile, c_oob_idx)\n"
+        "            buffer_ops.buffer_store(my_expert, sorted_e_rsrc, target)\n\n",
+    )
+    replace(
+        "                raw_store_idx = expert_idx + c_one",
+        "            val = _lds_load_raw(cumsum_mr, tid + c_one)",
+        "                # Zero the unused lanes of the first scan for E=385.\n"
+        "                if expert_idx < fx.Int32(k4_smem_cols - 1):\n"
+        "                    _lds_store_raw(cumsum_mr, padded, expert_idx + c_one)\n"
+        "            gpu.barrier()\n\n",
+    )
+    tag = "parallel" if parallel else "serial"
+    s = s.replace(
+        "@flyc.kernel(known_block_size=[K4_BLOCK,",
+        f'@flyc.kernel(name=f"zty_sort_{tag}_e{{E}}_k{{topk}}", known_block_size=[K4_BLOCK,',
+    )
+    if parallel:
+        replace("def _extend_prefix_sum_serial(", "@flyc.jit\ndef _fill_sentinel_slots")
+        replace(
+            "            # For E > K4_BLOCK: thread 0 serially",
+            "            # Read my_start and my_end",
+            (ROOT / "zty_moe_sort/parallel.py.in").read_text() + "\n",
+        )
+    compile(s, SORT_MODULE, "exec")
+    return s.encode()
+
+
+def export_sort(checkout: Path, solution: Path, mode: str = "serial") -> None:
+    if mode not in ("serial", "parallel"):
+        raise ValueError("expected serial or parallel expert scan")
+    blobs = _pinned(checkout, SORT_FILES)
+    blobs[SORT_MODULE] = _sort_body(blobs[SORT_MODULE], parallel=mode == "parallel")
+    blobs["kernel.py"] = (ROOT / "zty_moe_sort/kernel.py").read_bytes()
+    _write(solution, blobs)
 
 
 def export(
@@ -337,12 +459,13 @@ def export(
 
 
 def export_task(checkout: Path, task: Path) -> None:
-    if task.name != "zty_fp4_gemm":
+    independent = {"zty_fp4_gemm": export_gemm, "zty_moe_sort": export_sort}
+    if task.name not in independent:
         export_moe_task(checkout, task)
         return
     template = ROOT / task.name
     task.mkdir(parents=True)
-    export_gemm(checkout, task / "baseline")
+    independent[task.name](checkout, task / "baseline")
     for name in ("TASK.md", "eval.py", "atom_cases.py"):
         shutil.copyfile(template / name, task / name)
     shutil.copyfile(template / "task.toml.in", task / "task.toml")
@@ -365,16 +488,19 @@ def export_moe_task(checkout: Path, task: Path) -> None:
 
 
 def export_atom_reference(
-    checkout: Path, reference: Path, *, bm16=False, gemm=False
+    checkout: Path, reference: Path, *, bm16=False, gemm=False, sort=False
 ) -> None:
     """Keep the pinned baseline's imports separate from the submitted modules."""
     from kda.export import _rewrite_imports
 
+    if sum((bm16, gemm, sort)) > 1:
+        raise ValueError("choose one reference")
     if gemm:
-        if bm16:
-            raise ValueError("choose one reference")
         export_gemm(checkout, reference)
         task = ROOT / "zty_fp4_gemm"
+    elif sort:
+        export_sort(checkout, reference)
+        task = ROOT / "zty_moe_sort"
     else:
         export(checkout, reference, full_moe=True, bm16="ordered" if bm16 else None)
         task = ROOT / ("kimi_bm16" if bm16 else "kimi_moe")
@@ -390,7 +516,7 @@ def export_atom_reference(
         )
         if rewritten != source:
             path.write_text(rewritten)
-    if not gemm:
+    if not (gemm or sort):
         shutil.copyfile(ROOT / "bench_zty_moe.py", reference / "oracle.py")
     shutil.copyfile(task / "atom_cases.py", reference / "atom_cases.py")
     with (reference / "kernel.py").open("a") as f:
@@ -439,10 +565,17 @@ def main(argv=None):
         choices=("static", "runtime", "reviewed"),
         help="four-wave dense GEMM with static M/N, runtime M/N or the reviewed persistent schedule",
     )
+    optimization.add_argument(
+        "--moe-sort",
+        choices=("serial", "parallel"),
+        help="stable 32-row expert grouping for 385 or 896 experts",
+    )
     args = parser.parse_args(argv)
     task_name = "kimi_bm16" if args.bm16 else "kimi_moe"
     if args.fp4_gemm:
         task_name = "zty_fp4_gemm"
+    elif args.moe_sort:
+        task_name = "zty_moe_sort"
     if args.moe_task is not None and args.moe_task.name != task_name:
         parser.error(f"--task requires a new directory named {task_name}")
     baseline = args.moe_task or args.atom_reference
@@ -461,6 +594,8 @@ def main(argv=None):
             )
     if args.fp4_gemm:
         export_gemm(args.checkout, args.solution, args.fp4_gemm)
+    elif args.moe_sort:
+        export_sort(args.checkout, args.solution, args.moe_sort)
     else:
         export(
             args.checkout,
@@ -479,6 +614,7 @@ def main(argv=None):
             args.atom_reference,
             bm16=bool(args.bm16),
             gemm=bool(args.fp4_gemm),
+            sort=bool(args.moe_sort),
         )
     print(f"{REVISION} -> {args.solution}")
 
