@@ -124,7 +124,10 @@ export DEMO="$KDA/examples/rocm"
 ```
 
 Each judge directory includes `report.json`, `ledger.csv`, per-workload
-records and the submitted archive. The full task generated in
+records, the submitted archive and the transport request. To package a
+passing submission and rerun the probes with `--hub`, follow the
+[local export instructions](huggingface-export.md#local-zty_dev_moe-round-trip).
+The full task generated in
 `$WORK/kimi_moe` can be staged for agent development. Edit only the
 solution copy in `$WORK/moe` and use a new output directory to rescore.
 The full judge independently reconstructs the baseline from Git, checks

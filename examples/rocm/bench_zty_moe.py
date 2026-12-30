@@ -11,6 +11,7 @@ Use the independent judge for scored submissions.
 
 import argparse
 import hashlib
+import inspect
 import json
 import statistics
 import sys
@@ -205,7 +206,13 @@ def probe(fn, seed, device, *, balanced=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("solution", type=Path, help="trusted export_zty.py directory")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "solution", nargs="?", type=Path, help="trusted export_zty.py directory"
+    )
+    source.add_argument(
+        "--hub", type=Path, help="trusted local kda.export hub directory"
+    )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--balanced", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
@@ -217,18 +224,22 @@ def main():
         parser.error("expected gfx950")
     if version("flydsl") != "0.2.2+zty.c9e477e":
         parser.error("use the pinned zty_dev_moe worker")
-    sys.path.insert(0, str(args.solution.resolve(strict=True)))
-    from kimi_fp4_moe_16384_opt_simplify import run_kimi_fp4_mxfp4_moe_16384_all_flydsl
+    if args.hub:
+        from kernels import get_local_kernel
+
+        run = get_local_kernel(
+            args.hub.resolve(strict=True), trust_remote_code=True
+        ).run
+    else:
+        sys.path.insert(0, str(args.solution.resolve(strict=True)))
+        from kimi_fp4_moe_16384_opt_simplify import (
+            run_kimi_fp4_mxfp4_moe_16384_all_flydsl as run,
+        )
 
     device = torch.device("cuda:0")
     with torch.cuda.stream(torch.cuda.Stream(device=device)):
-        result = probe(
-            run_kimi_fp4_mxfp4_moe_16384_all_flydsl,
-            args.seed,
-            device,
-            balanced=args.balanced,
-        )
-    implementation = Path(sys.modules["kimi_fp4_moe_16384_opt_simplify"].__file__)
+        result = probe(run, args.seed, device, balanced=args.balanced)
+    implementation = Path(inspect.getfile(run))
     result["implementation_sha256"] = hashlib.sha256(
         implementation.read_bytes()
     ).hexdigest()

@@ -67,7 +67,8 @@ The MI355X target defaults to Triton and the
 [gfx950 hardware skill](../skills/gfx950-hardware/SKILL.md). Use
 `--language flydsl` for a declared FlyDSL task with a matching worker.
 See [FlyDSL](flydsl.md) for the extra skill, compiler build and Kimi
-MXFP4 examples. The worker
+MXFP4 examples. See [local export](huggingface-export.md#local-zty_dev_moe-round-trip)
+to build and reload a verified MI355X FlyDSL submission. The worker
 environment uses the image's packages with `uv run --no-sync`. Use a
 ROCm-compatible task and image. Custom task authors must port any CUDA-only
 baselines, prewarm steps, compiler flags, datasets or extensions themselves.

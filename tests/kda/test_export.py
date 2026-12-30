@@ -4,6 +4,7 @@
 import base64
 import csv
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import shutil
@@ -65,9 +66,9 @@ def _submission(root, files=None, entrypoint="solution/kernel.py", **row_changes
 
 @pytest.fixture
 def fake_builder(monkeypatch):
-    def build(source_dir, kernel_builder, unique_id):
+    def build(source_dir, kernel_builder, unique_id, *, backend="cuda"):
         package = next((source_dir / "torch-ext").iterdir())
-        variant = source_dir / "build/torch-cuda"
+        variant = source_dir / f"build/torch-{backend}"
         shutil.copytree(package, variant)
         (variant / "metadata.json").write_text(
             json.dumps({"id": f"_demo_{unique_id}", "digest": {"files": {}}})
@@ -76,8 +77,8 @@ def fake_builder(monkeypatch):
     monkeypatch.setattr(export, "_build", build)
 
 
-def _load(hub_dir):
-    variant = hub_dir / "build/torch-cuda"
+def _load(hub_dir, backend="cuda"):
+    variant = hub_dir / f"build/torch-{backend}"
     metadata = json.loads((variant / "metadata.json").read_text())
     spec = importlib.util.spec_from_file_location(
         metadata["id"], variant / "__init__.py"
@@ -224,6 +225,10 @@ def test_archive_changes_after_judging_are_rejected(tmp_path):
         ('cuda_capabilities = ["10.0"]', "cuda_capabilities = []"),
         ('repo_id = "example/demo-kernel"', 'repo_id = "example/../outside"'),
         ('repo_id = "example/demo-kernel"', 'repo_id = "example/class"'),
+        ("demo-kernel", "demo_kernel"),
+        ("demo-kernel", "Demo-kernel"),
+        ("demo-kernel", "demo-"),
+        ("demo-kernel", "x"),
     ],
 )
 def test_invalid_configuration(tmp_path, original, replacement):
@@ -337,4 +342,126 @@ def test_real_kernel_builder_round_trip(tmp_path):
     assert "kernel" not in metadata.get("provenance", {})
     for relative_path, digest in metadata["digest"]["files"].items():
         observed = hashlib.sha256((variant / relative_path).read_bytes()).digest()
+        assert base64.b64encode(observed).decode() == digest
+
+
+def _flydsl_submission(root, **kwargs):
+    args = _submission(
+        root,
+        files=kwargs.pop(
+            "files", {"kernel.py": "import flydsl\ndef run(): return 17\n"}
+        ),
+        **{"gpu_model": "AMD Instinct MI355 OAM", "cuda_version": "HIP 7.18", **kwargs},
+    )
+    config = args[2]
+    config.write_text(
+        config.read_text().replace(
+            'cuda_capabilities = ["10.0"]',
+            'rocm_archs = ["gfx950"]\nflydsl_version = "0.2.2+zty.c9e477e"',
+        )
+    )
+    return args
+
+
+def test_flydsl_build_is_rocm_only_and_pins_the_installed_abi(
+    tmp_path, fake_builder, monkeypatch
+):
+    args = _flydsl_submission(tmp_path)
+    hub = export.export_huggingface(*args)
+    build = tomllib.loads((args[-1] / "source/build.toml").read_text())
+    assert build["general"]["backends"] == ["rocm"]
+    assert build["general"]["python-depends"] == []
+    assert "cuda" not in build["general"]
+    assert build["torch-noarch"] == {"rocm_archs": ["gfx950"]}
+    readme = (hub / "README.md").read_text()
+    assert "flydsl==0.2.2+zty.c9e477e" in readme and "cuda" not in readme
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.6.0")
+    with pytest.raises(ImportError, match="requires flydsl"):
+        _load(hub, "rocm")
+    monkeypatch.setitem(sys.modules, "flydsl", object())
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.2.2+zty.c9e477e")
+    assert _load(hub, "rocm").run() == 17
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"gpu_model": "AMD Instinct MI300X"},
+        {"cuda_version": "12.8"},
+        {"files": {"kernel.py": "def run(): return 0\n"}},
+        {"correctness_passed": "False"},
+    ],
+)
+def test_flydsl_rejects_wrong_device_language_or_verdict(tmp_path, change):
+    args = _flydsl_submission(tmp_path, **change)
+    with pytest.raises(ValueError):
+        export.export_huggingface(*args)
+    assert not args[-1].exists()
+
+
+def test_flydsl_rejects_explicit_triton_language(tmp_path):
+    args = _flydsl_submission(tmp_path)
+    path = args[0] / "request.json"
+    request = json.loads(path.read_text())
+    path.write_text(json.dumps(dict(request, language="triton")))
+    with pytest.raises(ValueError, match="MI355X FlyDSL"):
+        export.export_huggingface(*args)
+    assert not args[-1].exists()
+
+
+def test_flydsl_bundle_keeps_zty_helpers_private(tmp_path, fake_builder, monkeypatch):
+    # zty_dev_moe uses the same package name as the Hugging Face loader.
+    args = _flydsl_submission(
+        tmp_path,
+        files={
+            "kernel.py": "from impl import run\n",
+            "impl.py": "from kernels.helpers import value\ndef run(): return value\n",
+            "kernels/helpers.py": "from flydsl import value\n",
+        },
+    )
+    loader = object()
+    monkeypatch.setitem(sys.modules, "kernels", loader)
+    monkeypatch.setitem(sys.modules, "flydsl", type("DSL", (), {"value": 17}))
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.2.2+zty.c9e477e")
+    assert _load(export.export_huggingface(*args), "rocm").run() == 17
+    assert sys.modules["kernels"] is loader
+    assert "kernels.helpers" not in sys.modules
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("gfx950", "gfx942"),
+        ('flydsl_version = "0.2.2+zty.c9e477e"', ""),
+        ("0.2.2+zty.c9e477e", "latest"),
+        ("rocm_archs", 'cuda_capabilities = ["10.0"]\nrocm_archs'),
+        ("rocm_archs", 'python_depends = ["nvidia-cutlass-dsl"]\nrocm_archs'),
+        ("rocm_archs", 'python_depends = ["flydsl"]\nrocm_archs'),
+    ],
+)
+def test_flydsl_config_is_explicit(tmp_path, old, new):
+    _, _, config, _ = _flydsl_submission(tmp_path)
+    config.write_text(config.read_text().replace(old, new))
+    with pytest.raises(ValueError):
+        export.ExportConfig.read(config)
+
+
+def test_real_rocm_kernel_builder_round_trip(tmp_path):
+    builder = shutil.which("kernel-builder")
+    if builder is None:
+        pytest.skip("kernel-builder is not installed")
+    args = _flydsl_submission(tmp_path)
+    hub = export.export_huggingface(*args, kernel_builder=builder)
+    variant = hub / "build/torch-rocm"
+    metadata = json.loads((variant / "metadata.json").read_text())
+    assert metadata["backend"] == {"type": "rocm", "archs": ["gfx950"]}
+    assert metadata["python-depends"] == []
+    assert "kernel" not in metadata.get("provenance", {})
+    assert not (hub / "build/torch-cuda").exists()
+    assert "LICENSE.txt" in metadata["digest"]["files"]
+    assert (variant / "LICENSE.txt").read_bytes() == (
+        tmp_path / "LICENSE.txt"
+    ).read_bytes()
+    for path, digest in metadata["digest"]["files"].items():
+        observed = hashlib.sha256((variant / path).read_bytes()).digest()
         assert base64.b64encode(observed).decode() == digest

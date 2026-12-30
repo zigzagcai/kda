@@ -9,6 +9,7 @@ evaluate submissions. Run --aiter in the unmodified model-serving environment.
 
 import argparse
 import hashlib
+import inspect
 import json
 import statistics
 from importlib.metadata import version
@@ -111,7 +112,13 @@ def check(ops, tokens, rotation):
             x[:, 3:, :128] = 1
             x[:, :, 128:256] = -0.0
         else:
-            x.random_(-32768, 32768)
+            # Sample the integers first, then round them to the input dtype.
+            # random_ on BF16 cannot represent every integer in this range.
+            x.copy_(
+                torch.randint(
+                    -32768, 32768, x.shape, dtype=torch.int16, device=x.device
+                )
+            )
         saved.copy_(x)
         graph.replay()
         expected = reference(x)
@@ -155,6 +162,9 @@ def main():
     parser.add_argument(
         "--aiter", action="store_true", help="include the serving kernel"
     )
+    parser.add_argument(
+        "--hub", type=Path, help="trusted local kda.export hub directory"
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if not rocm.enabled(torch) or torch.cuda.device_count() != 1:
@@ -163,10 +173,17 @@ def main():
         parser.error("expected gfx950")
     if args.aiter and version("flydsl").startswith("0.2.2"):
         parser.error("use the original serving image for the AITER comparison")
-    ops = {
-        "triton": load_kernel(BASELINE, "k31_triton"),
-        "flydsl": load_kernel(KERNEL, "k31_flydsl"),
-    }
+    if args.hub:
+        from kernels import get_local_kernel
+
+        solution = get_local_kernel(
+            args.hub.resolve(strict=True), trust_remote_code=True
+        ).run
+        source = Path(inspect.getfile(solution))
+    else:
+        solution = load_kernel(KERNEL, "k31_flydsl")
+        source = KERNEL
+    ops = {"triton": load_kernel(BASELINE, "k31_triton"), "flydsl": solution}
     if args.aiter:
         ops["aiter"] = aiter_impl()
     result = {
@@ -174,7 +191,7 @@ def main():
         "flydsl": version("flydsl"),
         "torch_hip_version": torch.version.hip,
         "timer": hip_timer.NAME,
-        "kernel_sha256": hashlib.sha256(KERNEL.read_bytes()).hexdigest(),
+        "kernel_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         "baseline_sha256": hashlib.sha256(BASELINE.read_bytes()).hexdigest(),
     }
     with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):

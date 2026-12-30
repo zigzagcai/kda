@@ -95,7 +95,21 @@ def main() -> int:
         runner.close()
     validate_report(report)
     (out / "report.json").write_text(json.dumps(asdict(report), indent=2) + "\n")
-    append_report(report, out / "ledger.csv", out / "workloads")
+    # Use the agent transport layout as well as the standalone archive so
+    # kda.export can verify the exact bytes that went to the evaluator.
+    cell = "rocm-example"
+    submission = out / "submissions" / cell / report.submission_id
+    submission.mkdir(parents=True)
+    shutil.copyfile(archive, submission / archive.name)
+    request = {
+        "submission_id": report.submission_id,
+        "token": cell,
+        "kernel": task.name,
+        "language": args.language or "triton",
+        "entrypoint": spec.entrypoint,
+    }
+    (submission / "request.json").write_text(json.dumps(request, indent=2) + "\n")
+    append_report(report, out / "ledger.csv", out / "workloads", cell=cell)
     for row in report.workloads:
         print(row.workload_id, row.status, row.speedup)
     print(out / "report.json")
