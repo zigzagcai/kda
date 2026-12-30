@@ -47,6 +47,7 @@ def main(argv=None):
                 "suite": "official",
                 "id": name,
                 "axes": {"tokens": 16384, "balanced": index},
+                "rebind_refresh": (1, 2, 3, 5, 6),
             }
             for index, name in enumerate(("routed", "balanced"))
         ],

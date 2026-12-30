@@ -36,6 +36,7 @@ def main(argv=None):
                 "suite": "official",
                 "id": f"padding_{padding}",
                 "axes": {"tokens": 16384, "padding": padding},
+                "rebind_refresh": (0, 1, 2),
             }
             for padding in (0, 385 * 127)
         ],

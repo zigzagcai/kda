@@ -29,7 +29,12 @@ def main(argv=None):
         name="kimi_k31_moe",
         task_dir=ROOT,
         workloads=[
-            {"suite": "official", "id": f"t{n}", "axes": {"tokens": n}}
+            {
+                "suite": "official",
+                "id": f"t{n}",
+                "axes": {"tokens": n},
+                "rebind_refresh": (1, 2, 4, 5, 6),
+            }
             for n in (8192, 16384)
         ],
         make_inputs=make_inputs,

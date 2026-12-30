@@ -172,3 +172,21 @@ def test_probe_isolates_routes_and_restores_weights(monkeypatch):
     for i, w in enumerate(calls):
         assert torch.equal(w[:, i], original[:, i])
         assert w.count_nonzero() == original[:, i].count_nonzero()
+
+
+@pytest.mark.parametrize("n", (4, 8, 16, 32, 64, 128))
+def test_timed_ids_change_routing_but_match_expert_work(n):
+    torch = pytest.importorskip("torch")
+    route = runpy.run_path(str(ROOT / "kimi_bm16/eval.py"))["_timed_ids"]
+    entry = {"id": f"t{n}", "suite": "official", "axes": {"tokens": n}}
+    counts = []
+    ids = []
+    for sample in (-1000, -3, 6):
+        selected = route({**entry, "_sample_index": sample}, "cpu")
+        assert selected.shape == (n, 8) and selected.dtype == torch.int32
+        assert selected.min() >= 0 and selected.max() < 384
+        assert torch.all(selected.sort(dim=1).values.diff() > 0)
+        assert all(not torch.equal(selected, other) for other in ids)
+        ids.append(selected)
+        counts.append(torch.bincount(selected.flatten(), minlength=384).sort().values)
+    assert all(torch.equal(counts[0], c) for c in counts[1:])
