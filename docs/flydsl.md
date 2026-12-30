@@ -16,12 +16,15 @@ their declared languages and dependencies.
 | [kimi_moe](../examples/rocm/kimi_moe) | Run routing sort, quantization, two projections, gated SiLU and scatter/reduce | Synchronized FlyDSL implementation exported directly from the pinned commit |
 | [kimi_bm16](zty-bm16.md) | Run the small-batch BM16 path with inline quantization and deterministic route reduction | Synchronized FlyDSL with an ordered FP32 sum |
 | [zty_fp4_gemm](zty-fp4-gemm.md) | Multiply two dense MXFP4 matrices, four waves per 256 × 256 tile | Pinned four-wave implementation with static M/N and a corrected B1 wait |
+| [zty_moe_sort](zty-moe-sort.md) | Group 16 of 896 or 9 of 385 expert picks per token into 32-row tiles | Pinned multiphase sort with a serial scan extension |
 
-The last four tasks target [zigzagcai/zty_FlyDSL on zty_dev_moe](https://github.com/zigzagcai/zty_FlyDSL/tree/c9e477e59005a72915c7d3b779761ee6c25bb489).
+The last five tasks target [zigzagcai/zty_FlyDSL on zty_dev_moe](https://github.com/zigzagcai/zty_FlyDSL/tree/c9e477e59005a72915c7d3b779761ee6c25bb489).
+The unmasked sort has a [three-kernel implementation](zty-moe-sort.md)
+that runs unchanged under both the branch compiler and serving FlyDSL 0.6.0.
 The dense GEMM includes the branch's 8192³ and 16384³ shapes.
 Start from `--fp4-gemm static`. The [reviewed persistent schedule](zty-fp4-gemm.md#reviewed-persistent-schedule)
 is an optional replay of a kernel agent experiment.
-The three MoE tasks use synthetic inputs with hidden size 7,168, intermediate size 512,
+The MXFP4 scatter, full MoE and BM16 tasks use synthetic inputs with hidden size 7,168, intermediate size 512,
 385 experts including one shared expert and nine routes. The scatter and
 full MoE tasks use 16,384 tokens. BM16 handles 4, 8, 16, 32, 64 and 128
 tokens. Kimi-K3.1-Pro has different expert counts, routing

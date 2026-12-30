@@ -94,3 +94,15 @@ For example, the unmasked BF16 epilogue after the latent expert down
 projection reduces 16 preweighted rows of width 3584 in route order
 using an FP32 accumulator. It has no inverse scatter or extra multiply.
 Do not substitute the nine-route MXFP4 scatter for this operation.
+
+For stable unmasked prefill sorting, check that each token selects distinct
+experts. The bitmask representation needs this invariant. It groups 32
+tokens per word and recovers the slot from the original IDs. Preserve the
+order inside each expert, both device counts and the high byte of each
+packed token. Use the pinned DPP wave scan and a workgroup barrier around
+shared scratch. Exercise both sides of expert 512, a hot expert, empty
+experts and a stream change. Refill the graph outputs with sentinels before
+each replay. The KDA task specifies every unused word, whereas AITER only
+defines the padded prefix. Give concurrently running graphs independent
+scratch. For code shared between 0.2.2 and 0.6.0, use the common pointer
+and copy atom APIs, including `fx.UniversalAtomicOr` for LDS masks.
