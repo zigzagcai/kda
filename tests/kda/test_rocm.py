@@ -375,6 +375,11 @@ def test_flydsl_tasks_are_opt_in():
     assert reduction.spec.languages == ("flydsl",)
     assert reduction.runtime_image == residual.runtime_image
     assert reduction.agent_image == scatter.agent_image
+    shard = Task.load(rocm_tasks / "kimi_k31_moe", language="flydsl")
+    assert shard.spec.languages == ("flydsl",)
+    assert shard.runtime_image == "kda:rocm"
+    assert shard.agent_image == "kda:rocm-agent"
+    assert shard.spec.workspace.baseline == "baseline.py"
     with pytest.raises(ValueError, match="triton"):
         Task.load(rocm_tasks / "kimi_k31_reduce", language="triton")
     with pytest.raises(ValueError, match="flydsl"):

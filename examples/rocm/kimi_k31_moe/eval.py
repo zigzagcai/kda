@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Score one full TP8 routed-expert shard with the serving FlyDSL ABI."""
+
+import runpy
+from pathlib import Path
+
+from kda.harness.bench_common import seed_for_entry
+from kda.harness.pipeline import run_task
+
+ROOT = Path(__file__).resolve().parent
+
+
+def main(argv=None):
+    baseline = runpy.run_path(str(ROOT / "baseline.py"))
+
+    def make_inputs(entry, device):
+        seed = seed_for_entry("kimi_k31_moe", entry)
+        return baseline["inputs"](entry["axes"]["tokens"], seed, device)
+
+    mode = ROOT / "mode.txt"
+    return run_task(
+        name="kimi_k31_moe",
+        task_dir=ROOT,
+        workloads=[
+            {"suite": "official", "id": f"t{n}", "axes": {"tokens": n}}
+            for n in (8192, 16384)
+        ],
+        make_inputs=make_inputs,
+        baseline_fn=baseline["run"],
+        input_names=("x", "w1", "w2", "weights", "ids", "s1", "s2", "valid"),
+        atol=0.0,
+        rtol=0.0,
+        scale_atol_by_rms=False,
+        group_axis="tokens",
+        warmup=3,
+        iters=10,
+        trials=3,
+        timing_mode=mode.read_text().strip() if mode.is_file() else "cuda_graph",
+        argv=argv,
+    )
+
+
+if __name__ == "__main__":
+    main()

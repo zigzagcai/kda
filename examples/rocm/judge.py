@@ -35,7 +35,13 @@ def main() -> int:
     parser.add_argument("--image", help="override the task's runtime image")
     parser.add_argument(
         "--task",
-        choices=("residual_pair", "kimi_mxfp4", "kimi_moe", "kimi_k31_reduce"),
+        choices=(
+            "residual_pair",
+            "kimi_mxfp4",
+            "kimi_moe",
+            "kimi_k31_reduce",
+            "kimi_k31_moe",
+        ),
         default="residual_pair",
     )
     parser.add_argument(
@@ -52,9 +58,9 @@ def main() -> int:
     parser.add_argument("--solution", type=Path)
     parser.add_argument("--mode", choices=("cuda_graph", "eager"), default="cuda_graph")
     args = parser.parse_args()
-    if args.task in {"kimi_mxfp4", "kimi_moe"}:
+    if args.task in {"kimi_mxfp4", "kimi_moe", "kimi_k31_moe"}:
         if not args.solution or args.language == "triton":
-            parser.error(f"{args.task} needs a FlyDSL --solution (see export_zty.py)")
+            parser.error(f"{args.task} needs a FlyDSL --solution (see docs/flydsl.md)")
         args.language = "flydsl"
     if args.task == "kimi_k31_reduce":
         if args.language == "triton":

@@ -1,0 +1,28 @@
+# One Kimi-K3.1-Pro TP8 expert shard on MI355X ({language.title})
+
+Implement `run(x, w1, w2, weights, ids, s1, s2, valid)` in `solution/kernel.py`.
+Return a fresh contiguous BF16 tensor of shape `[T, 3584]` on the current
+GPU. Read all inputs on the current HIP stream and preserve their contents.
+Support T of 8192 and 16384 and graph replay with changing inputs.
+
+* `x` contains `[T, 3584]` BF16 latent activations. The 896 routed experts
+  have an intermediate dimension of 384 on this tensor parallel rank.
+* `weights` and `ids` are `[T, 16]` FP32 route probabilities and int32
+  expert IDs. All routes are present. `valid` is a one-element int32 tensor
+  containing T. Exercise both uniform and skewed expert selection.
+* Both MXFP4 matrices use AITER's separated, preshuffled layout. They are
+  transported as bytes. The gate/up matrix `w1` is `[896, 768, 1792]` and
+  the down matrix `w2` is `[896, 3584, 192]`. Shuffled E8M0 scale bytes
+  `s1` and `s2` have shapes `[896*768, 112]` and `[896*3584, 16]`.
+  Preserve the four padded scale columns in the down projection.
+
+Use AITER sorting and the pinned FlyDSL A16W4 projection launchers.
+Preserve SiTUv2 with beta 4 and linear beta 25. Apply the router weight
+once in the down projection. Accumulate the 16 BF16 slots in route order
+in FP32 and round to BF16 at the end. Implement the reduction in FlyDSL.
+Do not call the fused reference, bypass an expert or synchronize on the
+timed path. The judge checks the full result with zero tolerances.
+
+Use the serving ABI with FlyDSL 0.6.0. The fixed zty_dev_moe example has
+different routing and quantization. This task excludes shared experts,
+communication, attention and serving overhead.
