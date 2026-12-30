@@ -1,0 +1,149 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Contract tests for the scoped BM16 source transformation and ordered oracle."""
+
+import runpy
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from kda.tasks import Task
+
+ROOT = Path(__file__).resolve().parents[2] / "examples/rocm"
+EXPORT = runpy.run_path(str(ROOT / "export_zty.py"))
+MODULE = EXPORT["BM16_MODULE"]
+
+
+@pytest.fixture
+def pinned(monkeypatch):
+    blobs = {
+        "LICENSE": b"preserve the notice",
+        "kimi_fp4_moe_16384.py": b"""
+TOKEN=16384
+MODEL_DIM=7168
+INTER_DIM=512
+EXPERTS=385
+TOPK=9
+_DLPACK_SAFE = ()
+def _run_compiled(*args): pass
+def _barrier(): pass
+def _view_safe(t): return t
+def _ptr_view_safe(t): return t
+import aiter
+""",
+        EXPORT["BM16_HELPERS"]: b"""
+MXFP4_BLOCK_M = 128
+def _ptr_buffer_resource(): pass
+def _dpp_xor_f32(): pass
+""",
+        MODULE: b'''
+def compile_kimi_mxfp4_gemm2_atomic_bm16():
+    out_nbytes = 128 * MODEL_DIM * 2
+    name = "BM16_ATOMIC_NT_v11"
+    def gemm2_atomic():
+        if True:
+            if True:
+                if True:
+                    if True:
+                        p = token_id * arith.constant(MODEL_DIM, type=i32)
+                        llvm.AtomicRMWOp()
+                    scf.YieldOp([])
+
+        if_valid = scf.IfOp(do_gemm)
+def kimi_mxfp4_gemm2_atomic_bm16(atomic_output):
+    """Run the local FlyDSL BM16 atomic GEMM2."""
+    if w2.element_size(): pass
+def run_kimi_fp4_mxfp4_moe_small_bm16_flydsl_gemm1_aiter_gemm2(): pass
+def run_kimi_fp4_mxfp4_moe_small_bm16_all_flydsl(): pass
+def run_kimi_fp4_mxfp4_moe_small_bm16_flydsl_sort_aiter_gemm(): pass
+''',
+    }
+
+    def read(cmd):
+        revision, name = cmd[-1].split(":")
+        assert cmd[3:5] == ["cat-file", "blob"]
+        assert revision == EXPORT["REVISION"]
+        assert name in blobs or name.startswith("kernels/")
+        return blobs.get(name, b"")
+
+    monkeypatch.setattr(subprocess, "check_output", read)
+    return blobs
+
+
+def test_bm16_atomic_and_ordered_export(tmp_path, pinned):
+    original = tmp_path / "original"
+    ordered = tmp_path / "ordered"
+    reference = tmp_path / "reference"
+    task = tmp_path / "kimi_bm16"
+    EXPORT["main"](["src", str(original), "--bm16", "atomic"])
+    EXPORT["main"](
+        ["src", str(ordered), "--bm16", "ordered", "--atom-reference", str(reference)]
+    )
+    EXPORT["export_moe_task"](tmp_path, task)
+    assert Task.load(task, language="flydsl").name == "kimi_bm16"
+    assert (task / "atom_cases.py").read_bytes() == (
+        reference / "atom_cases.py"
+    ).read_bytes()
+    assert (task / "baseline" / MODULE).read_bytes() == (ordered / MODULE).read_bytes()
+    for directory in [ordered, reference, original]:
+        assert (directory / "LICENSE").read_bytes() == pinned["LICENSE"]
+        assert "aiter" not in (directory / MODULE).read_text()
+        assert "import aiter" not in (directory / "kimi_fp4_moe_16384.py").read_text()
+        assert not (directory / EXPORT["MOE_MODULE"]).exists()
+        for file in directory.rglob("*.py"):
+            compile(file.read_bytes(), str(file), "exec")
+    src = (ordered / MODULE).read_text()
+    assert "packed >> arith.constant(24" in src and "llvm.StoreOp" in src
+    assert "llvm.AtomicRMWOp" not in src and "BM16_KDA_SLOTS" in src
+    assert "llvm.AtomicRMWOp" in (original / MODULE).read_text()
+    assert "from .bm16_layout import validate" in (reference / "kernel.py").read_text()
+    assert "from .atom_cases import make_cases" in (reference / "kernel.py").read_text()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--bm16", "atomic", "--atom-reference", "ref"],
+        ["--bm16", "atomic", "--moe-task", "kimi_bm16"],
+        ["--bm16", "ordered", "--moe-task", "kimi_moe"],
+        ["--bm16", "ordered", "--tuned"],
+        ["--bm16", "ordered", "--xcd"],
+    ],
+)
+def test_reject_incompatible_bm16_mode_before_writing(tmp_path, args):
+    with pytest.raises(SystemExit):
+        EXPORT["main"](["missing", str(tmp_path / "candidate"), *args])
+    assert not list(tmp_path.iterdir())
+
+
+def test_reject_changed_atomic_epilogue(tmp_path, pinned):
+    pinned[MODULE] = pinned[MODULE].replace(b"llvm.AtomicRMWOp", b"changed")
+    with pytest.raises(ValueError, match="BM16 section"):
+        EXPORT["export"](tmp_path, tmp_path / "untrusted", bm16="ordered")
+    assert not (tmp_path / "untrusted").exists()
+
+
+def test_ordered_oracle_respects_slots_and_rounding():
+    torch = pytest.importorskip("torch")
+    cases = runpy.run_path(str(ROOT / "kimi_bm16/atom_cases.py"))
+    oracle = SimpleNamespace(
+        decode=lambda matrix, scales: matrix, requantize=lambda x: x.float()
+    )
+    # Every gate is 1 and every up value is 1. Pick weights so that a
+    # running BF16 sum would lose a unit before the cancelling projection.
+    x = torch.ones((1, 1), dtype=torch.bfloat16)
+    ids = torch.tensor([[1, 0, 2]], dtype=torch.int32)
+    weights = torch.tensor([[512.0, 1.0, -256.0]])
+    first = torch.ones((3, 2, 1))
+    second = torch.tensor([1.0, 1.0, 2.0]).reshape(3, 1, 1) / torch.nn.functional.silu(
+        torch.tensor(1.0)
+    )
+    expected = cases["reference"](
+        oracle,
+        (x, None, None, ids, weights, None, None),
+        ((first, first), (second, second)),
+    )
+    assert torch.equal(expected, x)

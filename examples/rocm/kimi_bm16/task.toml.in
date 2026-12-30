@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+schema_version = 1
+name = "kimi_bm16"
+pack = "rocm"
+languages = ["flydsl"]
+gpu_count = 1
+
+[runtime]
+default = "kda:rocm-flydsl"
+agent_image = "kda:rocm-flydsl-agent"
+
+[eval]
+runner = "script"
+entry = "eval.py"
+prewarm = false
+timeout_s = 1200
+
+[size_policy]
+axis = "tokens"
+large_min = 64
+
+[workspace]
+baseline = "baseline"

@@ -39,6 +39,7 @@ def main() -> int:
             "residual_pair",
             "kimi_mxfp4",
             "kimi_moe",
+            "kimi_bm16",
             "kimi_k31_reduce",
             "kimi_k31_moe",
         ),
@@ -58,7 +59,8 @@ def main() -> int:
     parser.add_argument("--solution", type=Path)
     parser.add_argument("--mode", choices=("cuda_graph", "eager"), default="cuda_graph")
     args = parser.parse_args()
-    if args.task in {"kimi_mxfp4", "kimi_moe", "kimi_k31_moe"}:
+    zty_tasks = {"kimi_moe", "kimi_bm16"}
+    if args.task in zty_tasks | {"kimi_mxfp4", "kimi_k31_moe"}:
         if not args.solution or args.language == "triton":
             parser.error(f"{args.task} needs a FlyDSL --solution (see docs/flydsl.md)")
         args.language = "flydsl"
@@ -67,8 +69,10 @@ def main() -> int:
             parser.error("kimi_k31_reduce requires FlyDSL")
         args.language = "flydsl"
         args.solution = args.solution or ROOT / "kimi_k31_solution"
-    if (args.task == "kimi_moe") != bool(args.zty_checkout):
-        parser.error("specify --zty-checkout only and always for --task kimi_moe")
+    if (args.task in zty_tasks) != bool(args.zty_checkout):
+        parser.error(
+            "specify --zty-checkout only and always for --task kimi_moe or kimi_bm16"
+        )
     os.environ.setdefault("KDA_GPU_BACKEND", "rocm")
     if not rocm.enabled() or not rocm.visible_devices():
         parser.error("select an allocated ROCm GPU with ROCR_VISIBLE_DEVICES")
@@ -77,7 +81,7 @@ def main() -> int:
     # The benchmark owner fixes the mode before snapshotting the task. Never
     # take this setting from the candidate, its files or its environment.
     task_dir = out / "task" / args.task
-    if args.task == "kimi_moe":
+    if args.task in zty_tasks:
         prepare = runpy.run_path(str(ROOT / "export_zty.py"))["export_moe_task"]
         prepare(args.zty_checkout, task_dir)
     else:

@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parent
 SCATTER = "kimi_mxfp4_scatter_reduce_q_16384"
 FULL_MOE = "run_kimi_fp4_mxfp4_moe_16384_all_flydsl"
 MOE_MODULE = "kimi_fp4_moe_16384_opt_simplify.py"
+BM16_MODULE = "kimi_fp4_moe_small_bm16.py"
+BM16_HELPERS = "kimi_fp4_moe_16384_opt.py"
 XCD_MODULE_SHA256 = "c6a71df67bbc5fdf16225791d8d3b6ec4c34e9ccf76f8300ed488867d2ac3a15"
 SOURCES = (
     "LICENSE",
@@ -30,7 +32,7 @@ SOURCES = (
 )
 
 
-def _helpers(data: bytes) -> bytes:
+def _helpers(data: bytes, *, bm16=False) -> bytes:
     """Extract only dependencies of the all-FlyDSL module, without importing AITER.
 
     Its sibling also defines an unrelated mixed AITER/FlyDSL path. Recent AITER
@@ -39,6 +41,17 @@ def _helpers(data: bytes) -> bytes:
     text = data.decode()
     names = {"TOKEN", "MODEL_DIM", "INTER_DIM", "EXPERTS", "TOPK", "_run_compiled"}
     parts = [f"# Extracted from zigzagcai/zty_FlyDSL@{REVISION}, kimi_fp4_moe_16384.py"]
+    if bm16:
+        names.update({"_DLPACK_SAFE", "_view_safe", "_ptr_view_safe", "_barrier"})
+        parts.extend(
+            (
+                "from __future__ import annotations",
+                "import torch",
+                "import flydsl.compiler as flyc",
+                "import flydsl.expr as fx",
+                "from flydsl._mlir.dialects import llvm",
+            )
+        )
     for stmt in ast.parse(text).body:
         if isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Name):
             name = stmt.targets[0].id
@@ -107,6 +120,79 @@ def _xcd_candidate(data: bytes) -> bytes:
     return data
 
 
+def _section(source: str, start: str, end: str) -> str:
+    """Refuse to splice a different revision or an ambiguous region."""
+    if (
+        source.count(start) != 1
+        or source.count(end) != 1
+        or source.index(start) >= source.index(end)
+    ):
+        raise ValueError(f"unexpected zty BM16 section {start!r}")
+    return source[source.index(start) : source.index(end)]
+
+
+def _bm16(blobs: dict[str, bytes], mode: str) -> None:
+    """Keep only the all-FlyDSL path. Optionally split the atomic epilogue."""
+    template = ROOT / "kimi_bm16"
+    helpers = blobs[BM16_HELPERS].decode()
+    helpers = helpers[: helpers.index("MXFP4_BLOCK_M =")] + _section(
+        helpers, "def _ptr_buffer_resource(", "def _dpp_xor_f32("
+    )
+    blobs[BM16_HELPERS] = helpers.encode()
+    original = blobs[BM16_MODULE].decode()
+    prefix = "def run_kimi_fp4_mxfp4_moe_small_bm16_"
+    source = original[: original.index(prefix + "flydsl_gemm1_aiter_gemm2(")]
+    if mode == "atomic":
+        source += _section(
+            original, prefix + "all_flydsl(", prefix + "flydsl_sort_aiter_gemm("
+        )
+    else:
+        # Sorting packs the route in the high byte and the token in the
+        # low 24 bits. The original token guard already excludes padding.
+        atomic = _section(
+            source,
+            "                        llvm.AtomicRMWOp(",
+            "                    scf.YieldOp([])\n\n        if_valid = scf.IfOp(do_gemm)",
+        )
+        doc = _section(
+            source,
+            '    """Run the local FlyDSL BM16 atomic GEMM2.',
+            "    if w2.element_size()",
+        )
+        for old, new in (
+            ("BM16_ATOMIC_NT_v11", "BM16_KDA_SLOTS_v11"),
+            ("    out_nbytes = 128 * MODEL_DIM * 2\n", ""),
+            (
+                "token_id * arith.constant(MODEL_DIM, type=i32)",
+                "(token_id * arith.constant(TOPK, type=i32) + (packed >> arith.constant(24, type=i32))) * arith.constant(MODEL_DIM, type=i32)",
+            ),
+            (
+                atomic,
+                "                        llvm.StoreOp(frag_v, atomic_ptr, alignment=4)\n",
+            ),
+            (
+                doc,
+                '    """Write each weighted BF16 pair into its own [M, 9, 7168] slot."""\n',
+            ),
+        ):
+            if source.count(old) != 1:
+                raise ValueError(f"unexpected zty BM16 epilogue {old[:64]!r}")
+            source = source.replace(old, new)
+        head, tail = source.split("def compile_kimi_mxfp4_gemm2_atomic_bm16():")
+        tail = tail.replace("gemm2_atomic", "gemm2_slots").replace(
+            "atomic_output", "slots"
+        )
+        source = head + "def compile_kimi_mxfp4_gemm2_slots_bm16():" + tail
+        source = (
+            "# KDA modification: store each weighted route separately for an ordered sum.\n"
+            + source
+        )
+    compile(source, BM16_MODULE, "exec")
+    blobs[BM16_MODULE] = source.encode()
+    blobs["kernel.py"] = (template / f"{mode}.py").read_bytes()
+    blobs["bm16_layout.py"] = (template / "layout.py").read_bytes()
+
+
 def export(
     checkout: Path,
     solution: Path,
@@ -114,19 +200,31 @@ def export(
     full_moe: bool = False,
     tuned: bool = False,
     xcd: bool = False,
+    bm16: str | None = None,
 ) -> None:
-    if tuned and xcd:
+    if bm16 not in (None, "atomic", "ordered"):
+        raise ValueError("expected atomic or ordered BM16")
+    if sum((tuned, xcd, bool(bm16))) > 1:
         raise ValueError("Choose one zty optimization")
     # Never import the checkout or execute its GPU selection or benchmark scripts.
+    names = SOURCES
+    if bm16:
+        names = tuple(name for name in SOURCES if name != MOE_MODULE) + (
+            BM16_HELPERS,
+            BM16_MODULE,
+        )
     blobs = {
         name: subprocess.check_output(
             ["git", "-C", str(checkout), "cat-file", "blob", f"{REVISION}:{name}"]
         )
-        for name in SOURCES
+        for name in names
     }
     shared = "kimi_fp4_moe_16384.py"
-    blobs[shared] = _helpers(blobs[shared])
-    blobs[MOE_MODULE] = _protect_lds(blobs[MOE_MODULE])
+    blobs[shared] = _helpers(blobs[shared], bm16=bool(bm16))
+    if bm16:
+        _bm16(blobs, bm16)
+    else:
+        blobs[MOE_MODULE] = _protect_lds(blobs[MOE_MODULE])
     if tuned:
         blobs[MOE_MODULE] = _tune_gemm2(blobs[MOE_MODULE])
     if xcd:
@@ -136,6 +234,8 @@ def export(
         path = solution / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
+    if bm16:
+        return
     entry = FULL_MOE if full_moe or tuned or xcd else SCATTER
     (solution / "kernel.py").write_text(
         "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n"
@@ -149,22 +249,25 @@ def export(
 
 def export_moe_task(checkout: Path, task: Path) -> None:
     """Build the trusted task directly from Git, independently of the submission."""
-    if task.name != "kimi_moe":
-        raise ValueError("the task directory must be named kimi_moe")
-    template = ROOT / "kimi_moe"
+    if task.name not in ("kimi_moe", "kimi_bm16"):
+        raise ValueError("the task directory must be named kimi_moe or kimi_bm16")
+    template = ROOT / task.name
+    mode = "ordered" if task.name == "kimi_bm16" else None
     task.mkdir(parents=True)
-    export(checkout, task / "baseline", full_moe=True)
+    export(checkout, task / "baseline", full_moe=True, bm16=mode)
+    if mode:
+        shutil.copyfile(template / "atom_cases.py", task / "atom_cases.py")
     for name in ("TASK.md", "eval.py"):
         shutil.copyfile(template / name, task / name)
     shutil.copyfile(ROOT / "bench_zty_moe.py", task / "oracle.py")
     shutil.copyfile(template / "task.toml.in", task / "task.toml")
 
 
-def export_atom_reference(checkout: Path, reference: Path) -> None:
+def export_atom_reference(checkout: Path, reference: Path, *, bm16=False) -> None:
     """Keep the pinned baseline's imports separate from the submitted modules."""
     from kda.export import _rewrite_imports
 
-    export(checkout, reference, full_moe=True)
+    export(checkout, reference, full_moe=True, bm16="ordered" if bm16 else None)
     local = {
         path.stem
         for path in reference.iterdir()
@@ -178,7 +281,8 @@ def export_atom_reference(checkout: Path, reference: Path) -> None:
         if rewritten != source:
             path.write_text(rewritten)
     shutil.copyfile(ROOT / "bench_zty_moe.py", reference / "oracle.py")
-    shutil.copyfile(ROOT / "kimi_moe/atom_cases.py", reference / "atom_cases.py")
+    task = ROOT / ("kimi_bm16" if bm16 else "kimi_moe")
+    shutil.copyfile(task / "atom_cases.py", reference / "atom_cases.py")
     with (reference / "kernel.py").open("a") as f:
         f.write("from .atom_cases import make_cases\n")
 
@@ -209,10 +313,18 @@ def main(argv=None):
         action="store_true",
         help="export the full MoE agent candidate with XCD tile scheduling, retiled GEMM2 and scale sorting",
     )
+    optimization.add_argument(
+        "--bm16",
+        choices=("ordered", "atomic"),
+        help="small MoE at 4..128 tokens, ordered for scoring or original atomic for diagnostics",
+    )
     args = parser.parse_args(argv)
-    if args.moe_task is not None and args.moe_task.name != "kimi_moe":
-        parser.error("--moe-task requires a new directory named kimi_moe")
+    task_name = "kimi_bm16" if args.bm16 else "kimi_moe"
+    if args.moe_task is not None and args.moe_task.name != task_name:
+        parser.error(f"--moe-task requires a new directory named {task_name}")
     baseline = args.moe_task or args.atom_reference
+    if baseline and args.bm16 == "atomic":
+        parser.error("use --bm16 ordered for scored tasks and ATOM references")
     for path in (args.solution, baseline):
         if path is not None and (path.exists() or path.is_symlink()):
             parser.error(f"expected a new output directory: {path}")
@@ -228,11 +340,12 @@ def main(argv=None):
         full_moe=baseline is not None,
         tuned=args.tuned,
         xcd=args.xcd,
+        bm16=args.bm16,
     )
     if args.moe_task is not None:
         export_moe_task(args.checkout, args.moe_task)
     if args.atom_reference is not None:
-        export_atom_reference(args.checkout, args.atom_reference)
+        export_atom_reference(args.checkout, args.atom_reference, bm16=bool(args.bm16))
     print(f"{REVISION} -> {args.solution}")
 
 
