@@ -179,10 +179,38 @@ def _copy_public_task_tree(
             shutil.copy2(src, out)
 
 
+def _rocm_instructions(instructions: Path) -> None:
+    text = instructions.read_text(encoding="utf-8")
+    start = text.index(" `--lock-clock MHZ` locks")
+    end = text.index("\n## Benchmark", start)
+    text = (
+        text[:start]
+        + " Clock control is disabled on ROCm (exit code `4`).\n"
+        + "- Where available, use `rocprofv3` in a separate profiling job.\n"
+        + "  The benchmark uses HIP stream events on the assigned GPU.\n"
+        + text[end:]
+    )
+    instructions.write_text(
+        text.replace(" [--lock-clock MHZ]", "")
+        .replace("profiles/*.ncu-rep", "profiles/*.csv")
+        .replace("CUDA Graph", "HIP Graph"),
+        encoding="utf-8",
+    )
+
+
 def stage_task_workspace(
-    task: TaskSpec, work_dir: Path, agents_extra: str = ""
+    task: TaskSpec,
+    work_dir: Path,
+    agents_extra: str = "",
+    *,
+    gpu_backend: str | None = None,
 ) -> None:
     """Stage a clean, git-initialized agent workspace for any declarative task."""
+    from kda.harness import rocm
+
+    if gpu_backend not in (None, "cuda", "rocm"):
+        raise ValueError("unsupported GPU backend")
+    amd = rocm.enabled() if gpu_backend is None else gpu_backend == "rocm"
     repo = work_dir / "repo"
     repo.mkdir(parents=True)
     copy_files(
@@ -201,8 +229,10 @@ def stage_task_workspace(
             ("scripts", "scripts"),
         ),
     )
+    if amd:
+        _rocm_instructions(repo / "AGENTS.md")
     copy_files(
-        gpu_environment_root(),
+        gpu_environment_root() / "rocm" if amd else gpu_environment_root(),
         repo,
         (("pyproject.toml", "pyproject.toml"), ("uv.lock", "uv.lock")),
     )

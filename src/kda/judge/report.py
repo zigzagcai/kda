@@ -63,6 +63,7 @@ class Provenance:
     cuda_version: str
     scoring_schema_version: str = SCORING_SCHEMA_VERSION
     timing_mode: str | None = None
+    timer_backend: str | None = None
 
 
 @dataclass(frozen=True)
@@ -244,6 +245,8 @@ def validate_report(report) -> None:
     provenance = data.get("provenance") or {}
     if provenance.get("timing_mode") not in (None, "cuda_graph", "eager"):
         raise InvalidReport("invalid timing_mode in provenance")
+    if provenance.get("timer_backend") not in (None, "hip_event", "cupti"):
+        raise InvalidReport("invalid timer_backend in provenance")
     mode = data.get("scoring_mode")
     if mode not in PRIMARY_METRICS:
         raise InvalidReport(f"scoring_mode must be one of {tuple(PRIMARY_METRICS)}")

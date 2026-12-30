@@ -27,6 +27,9 @@ from pathlib import Path
 
 import torch
 
+from kda.harness import rocm
+
+from . import hip_timer
 from . import size_policy as _size_policy
 from .graph_rebind import rebind as _rebind
 from .verify import (
@@ -90,6 +93,23 @@ def choose_device(device_setting: str) -> torch.device:
     if device_setting != "auto":
         device = torch.device(device_setting)
         torch.cuda.set_device(device)
+        return device
+
+    if rocm.enabled(torch):
+        cards = rocm.visible_devices()
+        if len(cards) != torch.cuda.device_count() or not cards:
+            raise EnvironmentMismatch("HIP and KFD disagree on the visible GPU count")
+        index, selected = min(
+            enumerate(cards),
+            key=lambda item: (
+                int(item[1].read("mem_info_vram_used")),
+                int(item[1].read("gpu_busy_percent", "0")),
+                item[0],
+            ),
+        )
+        device = torch.device(f"cuda:{index}")
+        torch.cuda.set_device(device)
+        print(f"selected ROCm {selected.uuid} ({selected.arch}) on {device}")
         return device
 
     rows = (
@@ -533,9 +553,68 @@ def _cute_dsl_version() -> str:
         return "unknown"
 
 
+def _hip_environment(device: torch.device, props) -> dict:
+    cards = rocm.visible_devices()
+    local = device.index if device.index is not None else torch.cuda.current_device()
+    if len(cards) != torch.cuda.device_count() or not 0 <= local < len(cards):
+        raise EnvironmentMismatch("cannot resolve the HIP ordinal to a physical GPU")
+    card = cards[local]
+    arch = props.gcnArchName.split(":")[0]
+    if card.arch != arch:
+        raise EnvironmentMismatch("HIP and KFD architectures disagree")
+    pci = tuple(
+        getattr(props, field, None)
+        for field in ("pci_domain_id", "pci_bus_id", "pci_device_id")
+    )
+    if all(isinstance(part, int) for part in pci):
+        address = "{:04x}:{:02x}:{:02x}".format(*pci)
+        if card.pci_bus.lower().split(".")[0] != address:
+            raise EnvironmentMismatch("HIP and KFD PCI addresses disagree")
+    # Bind the GPU-specific version, identities, cache and compiler environment
+    # to the trace. Never substitute CUDA/FlashInfer values on HIP.
+    return {
+        "backend": "rocm",
+        "timer": hip_timer.NAME,
+        "cache_sweep_bytes": hip_timer.SWEEP_BYTES,
+        "gpu_name": props.name,
+        "gpu_uuid": card.uuid,
+        "pci_bus_id": card.pci_bus,
+        "gpu_arch": arch,
+        "gcn_arch_name": props.gcnArchName,
+        "driver_version": rocm.driver_version(),
+        "total_memory_bytes": props.total_memory,
+        "multiprocessor_count": props.multi_processor_count,
+        "l2_cache_size_bytes": getattr(props, "L2_cache_size", None),
+        "torch_hip_version": torch.version.hip,
+        "torch_version": str(torch.__version__),
+        "triton_tree_sha256": _module_tree_sha256("triton"),
+        "python_version": sys.version,
+        "python_implementation": platform.python_implementation(),
+        "platform": platform.platform(),
+        "libc": list(platform.libc_ver()),
+        "python_packages_sha256": _python_packages_sha256(),
+        "runtime_environment": {
+            name: os.environ.get(name, "")
+            for name in (
+                *rocm.VISIBILITY,
+                "KDA_GPU_BACKEND",
+                "HSA_OVERRIDE_GFX_VERSION",
+                "HSA_ENABLE_SDMA",
+                "HIP_LAUNCH_BLOCKING",
+                "AMD_SERIALIZE_KERNEL",
+                "PYTORCH_HIP_ALLOC_CONF",
+                "PYTORCH_CUDA_ALLOC_CONF",
+                "ROCM_PATH",
+            )
+        },
+    }
+
+
 def capture_environment(device: torch.device) -> dict:
     """Capture the exact hardware and software identity used by a frozen trace."""
     props = torch.cuda.get_device_properties(device)
+    if rocm.enabled(torch):
+        return _hip_environment(device, props)
     env = {
         "gpu_name": props.name,
         "compute_capability": f"{props.major}.{props.minor}",
@@ -855,6 +934,19 @@ def time_fn(
     aggregate=statistics.median,
     keep_busy=True,
 ):
+    if rocm.enabled(torch):
+        times = hip_timer.time_reference(
+            torch,
+            device,
+            fn,
+            args,
+            warmup=warmup,
+            iters=iters,
+            graph=use_cuda_graph,
+            keep_busy=keep_busy,
+        )
+        return aggregate(times), hip_timer.NAME
+
     del device  # Kept in the shared timing API; CUPTI selects the active CUDA device.
     _reset_persisting_l2_cache()
     _require_cupti()

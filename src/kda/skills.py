@@ -21,6 +21,7 @@ class GpuTarget(NamedTuple):
 
 # --gpu describes the worker, which may be remote from the launcher.
 GPU_TARGETS = {
+    "mi355x": GpuTarget("CDNA 4", "gfx950", "gfx950-hardware"),
     "h100": GpuTarget("9.0", "sm_90a", "sm90-hardware"),
     "h200": GpuTarget("9.0", "sm_90a", "sm90-hardware"),
     "b200": GpuTarget("10.0", "sm_100a", "sm100-hardware"),
@@ -31,6 +32,7 @@ GPU_TARGETS = {
 
 # Keys are directory names under skills/. Values go into the cell's AGENTS.md.
 SKILLS = {
+    "gfx950-hardware": "Design and measure ROCm Triton kernels on AMD Instinct MI355X.",
     "sm90-hardware": "Check Hopper limits, warpgroup synchronization and instruction behavior.",
     "sm100-hardware": "Check Blackwell limits, memory layouts and synchronization contracts.",
     "kernel-profiling": (
@@ -46,7 +48,9 @@ _IGNORE = shutil.ignore_patterns(
 )
 
 
-def default_skills(gpu: str) -> tuple[str, str]:
+def default_skills(gpu: str) -> tuple[str, ...]:
+    if gpu == "mi355x":
+        return (GPU_TARGETS[gpu].hardware_skill,)
     return GPU_TARGETS[gpu].hardware_skill, "kernel-profiling"
 
 

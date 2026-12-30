@@ -339,7 +339,7 @@ def main(argv: list[str] | None = None) -> None:
     if not args.prewarm and args.candidate is None:
         parser.error("--candidate is required unless --prewarm")
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA is required")
+        raise RuntimeError("A CUDA or ROCm GPU is required")
 
     config_path = _resolve_task_path(TASK_ROOT, args.config).resolve()
     task_root = config_path.parent

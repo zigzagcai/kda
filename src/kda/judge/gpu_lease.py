@@ -30,6 +30,7 @@ from ..gpu_locks import (
     try_lock_card,
     unlock_card,
 )
+from ..harness import rocm
 
 __all__ = [
     "DEFAULT_LOCK_DIR",
@@ -48,7 +49,9 @@ class NoGpuAvailable(RuntimeError):
 
 
 def visible_gpu_indices(*, cuda_python: Path | None = None) -> list[int]:
-    """The GPU indices this process may use (respecting CUDA_VISIBLE_DEVICES)."""
+    """Physical GPU indices, within the runtime's visible allocation."""
+    if rocm.enabled():
+        return [card.index for card in rocm.visible_devices()]
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if visible is not None and not visible.strip():
         return []
@@ -119,7 +122,9 @@ def visible_gpu_indices(*, cuda_python: Path | None = None) -> list[int]:
 
 
 def gpu_uuids(gpus) -> list[str]:
-    """The UUIDs of the cards at these NVML indices."""
+    """The UUIDs of the cards at these physical indices."""
+    if rocm.enabled():
+        return [card.uuid for card in rocm.selected_devices(gpus)]
     import pynvml
 
     pynvml.nvmlInit()
@@ -135,6 +140,8 @@ def gpu_uuids(gpus) -> list[str]:
 
 def cuda_visible_devices(gpus) -> str:
     """Use UUIDs inside allocations/containers where CUDA can renumber devices."""
+    if rocm.enabled():
+        return ",".join(gpu_uuids(gpus))
     container_devices = os.environ.get("NVIDIA_VISIBLE_DEVICES", "")
     uuid_visible = any(
         token.strip().startswith(("GPU-", "MIG-"))
@@ -169,7 +176,7 @@ def exclusive_gpus(
         if gpu_indices is not None
         else visible_gpu_indices(cuda_python=cuda_python)
     )
-    if gpu_indices is not None and os.environ.get("SLURM_JOB_ID"):
+    if gpu_indices is not None and (os.environ.get("SLURM_JOB_ID") or rocm.enabled()):
         visible = visible_gpu_indices(cuda_python=cuda_python)
         candidates = [gpu for gpu in candidates if gpu in visible]
     deadline = time.monotonic() + max(0.0, wait_timeout_s)

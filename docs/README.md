@@ -62,6 +62,7 @@ in `feedback.txt` and compare [scores](creating-tasks.md#scoring-modes) in
 | Start from a serving engine | [Engine to kernel](../engine/workflows/engine_to_kernel/README.md) · [Kernel to engine](../engine/workflows/kernel_to_engine/README.md) · [Engine skills](../engine/README.md) |
 | Define an operator | [External tasks](creating-tasks.md) · [Use a trace](trace-tasks.md) · [Fetch datasets](kda-forward-real-workloads.md) |
 | Configure an agent | [Workflows](../workflows/README.md) · [GPU skills](../skills/README.md) · [Claude accounts](claude-accounts.md) |
+| Run on AMD Instinct MI355X | [ROCm setup, example and measurements](rocm.md) |
 | Manage a run | [Launcher](../launcher/README.md) · [Experiments](running-experiments.md) · [GPU backends](backends.md) · [TIRx on Blackwell](blackwell-tirx.md) |
 | Design a correctness check | [Top-K demo](../examples/custom_task_example/README.md) · [Judge design](designing-judges.md) · [Error bounds by kernel](kernel-acceptance.md) · [Baseline self-check](creating-tasks.md#check-the-baseline) |
 | Share a verified kernel | [Export to Hugging Face](huggingface-export.md) |

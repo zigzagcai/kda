@@ -9,7 +9,12 @@
   <a href="https://github.com/NVlabs/kda/tree/wishlist#submit"><img height="24" alt="Request a Kernel" src="https://img.shields.io/badge/Request_a_Kernel-24292F?style=flat&amp;logo=github&amp;logoColor=white"></a>
 </p>
 
-**KDA uses coding agents to optimize CUDA kernels for real workloads.**
+**KDA uses coding agents to optimize GPU kernels for real workloads.**
+
+This branch adds [AMD Instinct MI355X on ROCm](docs/rocm.md), including
+a Triton example, HIP event timing, KFD device admission and local Docker
+and native execution. The upstream NVIDIA setup remains the default.
+
 Each task defines the operator, workloads, baseline and accuracy targets.
 Agents optimize kernels in parallel on shared GPUs. An isolated judge
 checks each submission and measures its speedup over the baseline.

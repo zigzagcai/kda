@@ -27,7 +27,7 @@ from pathlib import Path
 import torch
 import torch.multiprocessing as torch_multiprocessing
 
-from kda.harness import fence
+from kda.harness import fence, hip_timer, rocm
 from kda.harness.graph_rebind import rebind
 
 _CUPTI_ESTIMATION_CALLS = 6
@@ -469,9 +469,19 @@ def _worker_main(
             _confine(Path(candidate_path), Path(scratch_text))
         if device.type == "cuda":
             torch.cuda.set_device(device)
-            timer = _TrustedTimer(device)
+            hip = rocm.enabled(torch)
+            if hip:
+                timer = hip_timer.HipTimer(torch, device)
+                # No CUDA calibration calls or CUDA persisting L2 on HIP.
+                timer_reset_persisting_l2 = None
+                timer_batch = timer.measure_batch
+                estimation_calls = 0
+            else:
+                timer = _TrustedTimer(device)
+                timer_reset_persisting_l2 = timer.reset_persisting_l2
+                timer_batch = timer.measure
+                estimation_calls = _CUPTI_ESTIMATION_CALLS
             timer_measure = timer.measure
-            timer_reset_persisting_l2 = timer.reset_persisting_l2
             timer_synchronize = timer.synchronize
         send_response(0, status="ready")
     except BaseException as exc:  # noqa: BLE001 - candidate may raise SystemExit.
@@ -582,11 +592,14 @@ def _worker_main(
                     batch_request_id=request_id,
                     candidate_run=run,
                     batch_held_outputs=held_outputs,
+                    timed_results=batch_results,
                     batch_seen_output_ptrs=seen_output_ptrs,
+                    measure_call=None,
                 ):
                     nonlocal call_index
-                    timer_reset_persisting_l2()
-                    timed_index = call_index - _CUPTI_ESTIMATION_CALLS - batch_warmup
+                    if timer_reset_persisting_l2 is not None:
+                        timer_reset_persisting_l2()
+                    timed_index = call_index - estimation_calls - batch_warmup
                     if not 0 <= timed_index < batch_iters:
                         timed_index = None
                     send_response(
@@ -604,7 +617,11 @@ def _worker_main(
                     call_args = supplied["args"]
                     call_started_ns = monotonic_ns()
                     with no_grad():
-                        result = candidate_run(*call_args)
+                        if measure_call is None:
+                            result = candidate_run(*call_args)
+                        else:
+                            # The host input handshake above is never timed.
+                            result = measure_call(candidate_run, call_args)
                     timer_synchronize()
                     call_wall_ms = (monotonic_ns() - call_started_ns) / 1_000_000.0
                     _, outputs = materialize_outputs(result, device)
@@ -625,19 +642,19 @@ def _worker_main(
                         call_wall_ms=call_wall_ms,
                     )
                     if timed_index is not None:
-                        batch_results.append(result)
+                        timed_results.append(result)
                     call_index += 1
                     return result
 
-                times = timer_measure(
+                times = timer_batch(
                     invoke_batch,
                     warmup=warmup,
                     iters=iters,
                 )
-                expected_calls = _CUPTI_ESTIMATION_CALLS + warmup + iters
+                expected_calls = estimation_calls + warmup + iters
                 if call_index != expected_calls or len(times) != iters:
                     raise RuntimeError(
-                        "unexpected CUPTI call sequence: "
+                        "unexpected timer call sequence: "
                         f"{call_index}/{expected_calls} calls, {len(times)}/{iters} times"
                     )
                 send_response(
@@ -925,6 +942,8 @@ class CandidateWorker:
         capture_index: int | None,
     ):
         self._assert_no_child_processes()
+        hip = rocm.enabled(torch)
+        estimation_calls = 0 if hip else _CUPTI_ESTIMATION_CALLS
         candidate_wall_ms = 0.0
         request_id = self._send(
             "time_batch",
@@ -940,9 +959,7 @@ class CandidateWorker:
             status = response.get("status")
             if status == "need_input":
                 call_index = response.get("call_index")
-                expected_timed_index = (
-                    next_call_index - _CUPTI_ESTIMATION_CALLS - warmup
-                )
+                expected_timed_index = next_call_index - estimation_calls - warmup
                 if not 0 <= expected_timed_index < iters:
                     expected_timed_index = None
                 if (
@@ -974,9 +991,7 @@ class CandidateWorker:
             if status == "iteration_complete":
                 self._assert_no_child_processes()
                 timed_index = response.get("timed_index")
-                expected_timed_index = (
-                    next_call_index - _CUPTI_ESTIMATION_CALLS - warmup
-                )
+                expected_timed_index = next_call_index - estimation_calls - warmup
                 if not 0 <= expected_timed_index < iters:
                     expected_timed_index = None
                 if (
@@ -1021,7 +1036,7 @@ class CandidateWorker:
                 raise CandidateWorkerError("candidate worker returned invalid timings")
             if (
                 awaiting_iteration
-                or next_call_index != _CUPTI_ESTIMATION_CALLS + warmup + iters
+                or next_call_index != estimation_calls + warmup + iters
                 or call_count != next_call_index
             ):
                 raise CandidateWorkerError("candidate timing call sequence is invalid")
@@ -1042,7 +1057,7 @@ class CandidateWorker:
             return (
                 # Include all work in an eager batch, including uneven dispatches.
                 statistics.fmean(values),
-                "cupti",
+                hip_timer.NAME if hip else "cupti",
                 candidate_wall_ms,
                 output,
                 selected_context,

@@ -1,0 +1,350 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU-only checks for AMD admission, timing and KDA result provenance."""
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from kda import gpu_clocks, gpu_locks
+from kda.backends.docker import DockerExecutor
+from kda.backends.executor import ExecRequest, sanitize_env
+from kda.harness import hip_timer, rocm
+from kda.judge import gpu_lease
+from kda.judge.evaluator import RawResult, SubmissionSpec, evaluate
+from kda.judge.report import InvalidReport, validate_report
+from kda.tasks import Task
+
+ROOT = Path(__file__).resolve().parents[2]
+UUIDS = ("GPU-00000000000000ab", "GPU-00000000000000fe")
+
+
+@pytest.fixture
+def hardware(tmp_path, monkeypatch):
+    for key in rocm.VISIBILITY:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("KDA_GPU_BACKEND", "rocm")
+    for field in ("KFD", "DRM", "DEV", "DRIVER_VERSION"):
+        monkeypatch.setattr(rocm, field, tmp_path / field)
+    rocm.DRIVER_VERSION.write_text("6.16.13\n")
+    (rocm.DEV / "dri").mkdir(parents=True)
+    (rocm.DEV / "kfd").touch()
+    (rocm.KFD / "proc").mkdir(parents=True)
+    cpu = rocm.KFD / "topology/nodes/0"
+    cpu.mkdir(parents=True)
+    (cpu / "gpu_id").write_text("0")
+    # KFD order and render-node order need not agree.
+    for i, uid in enumerate((0xAB, 0xFE)):
+        node = cpu.parent / str(1 + i)
+        node.mkdir()
+        (node / "gpu_id").write_text(str(40 + i))
+        minor = 129 - i
+        (node / "properties").write_text(
+            f"drm_render_minor {minor}\nunique_id {uid}\ngfx_target_version 90500\n"
+        )
+        render = f"renderD{minor}"
+        (rocm.DEV / "dri" / render).touch()
+        path = rocm.DRM / render / "device"
+        path.mkdir(parents=True)
+        (path / "unique_id").write_text(f"{uid:x}")
+        (path / "product_name").write_text("AMD Instinct MI355X")
+    return rocm.visible_devices()
+
+
+def test_hip_build_and_backend_disagreement(monkeypatch):
+    for key in (*rocm.VISIBILITY, "KDA_GPU_BACKEND"):
+        monkeypatch.delenv(key, raising=False)
+    assert not rocm.enabled()
+    torch = SimpleNamespace(version=SimpleNamespace(hip="7.2", cuda=None))
+    assert rocm.enabled(torch)
+    monkeypatch.setenv("KDA_GPU_BACKEND", "cuda")
+    with pytest.raises(RuntimeError, match="disagrees"):
+        rocm.enabled(torch)
+    monkeypatch.setenv("KDA_GPU_BACKEND", "rocm")
+    with pytest.raises(RuntimeError, match="disagrees"):
+        rocm.enabled(SimpleNamespace(version=SimpleNamespace(hip=None, cuda="13")))
+    monkeypatch.setenv("KDA_GPU_BACKEND", "other")
+    with pytest.raises(ValueError):
+        rocm.enabled()
+
+
+def test_kfd_identity_masks_and_child(hardware, monkeypatch):
+    assert [card.uuid for card in hardware] == list(UUIDS)
+    assert [card.arch for card in hardware] == ["gfx950", "gfx950"]
+    assert hardware[0].render.name == "renderD129"
+    assert rocm.driver_version() == "6.16.13"
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", ",".join(reversed(UUIDS)))
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
+    assert gpu_lease.visible_gpu_indices() == [1]
+    assert gpu_lease.gpu_uuids([1]) == [UUIDS[1]]
+    assert gpu_lease.cuda_visible_devices([1]) == UUIDS[1]
+    with pytest.raises(ValueError, match="outside"):
+        DockerExecutor("test", gpu_indices=(0,))
+    env = rocm.child_env([hardware[1]], {"HIP_VISIBLE_DEVICES": "1", "A": "a"})
+    assert env["A"] == "a"
+    assert env["ROCR_VISIBLE_DEVICES"] == UUIDS[1]
+    assert "HIP_VISIBLE_DEVICES" not in env
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    with pytest.raises(ValueError, match="ambiguous"):
+        rocm.visible_devices()
+
+
+@pytest.mark.parametrize("mask", ["0,0", "0," + UUIDS[0], "2", "GPU-bad", "0,"])
+def test_no_fallback_on_ambiguous_allocation(hardware, monkeypatch, mask):
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", mask)
+    with pytest.raises(ValueError):
+        rocm.visible_devices()
+
+
+def test_kfd_rejects_wrong_drm_mapping_and_missing_mounts(hardware):
+    hardware[0].render.unlink()
+    assert rocm.visible_devices() == [hardware[1]]
+    (hardware[1].sysfs / "unique_id").write_text("1234")
+    with pytest.raises(RuntimeError, match="unverified"):
+        rocm.visible_devices()
+    (rocm.DEV / "kfd").unlink()
+    assert rocm.visible_devices() == []
+
+
+def test_foreign_vram_and_queue_and_missing_accounting(hardware):
+    for pid in ("6171", "6172", "6173"):
+        proc = rocm.KFD / "proc" / pid
+        (proc / "queues").mkdir(parents=True)
+        (proc / "vram_40").write_text("1" if pid == "6171" else "0")
+        (proc / "vram_41").write_text("0")
+    queue = rocm.KFD / "proc/6172/queues/2"
+    queue.mkdir()
+    (queue / "gpuid").write_text("40")
+    assert gpu_locks.foreign_pids(0) == [6171, 6172]
+    assert gpu_locks.foreign_pids(1) == []
+    (proc / "vram_41").unlink()
+    with pytest.raises(FileNotFoundError):
+        gpu_locks.foreign_pids(1)
+
+
+def test_broker_owns_visibility_and_clocks(hardware):
+    clean, dropped = sanitize_env(
+        {k: "0" for k in (*rocm.VISIBILITY, "KDA_GPU_BACKEND")}
+    )
+    assert clean == {}
+    assert set(dropped) == {*rocm.VISIBILITY, "KDA_GPU_BACKEND"}
+    with pytest.raises(gpu_clocks.ClockLockDenied, match="ROCm"):
+        gpu_clocks.lock_sm_clock(1, 900)
+    assert gpu_clocks.applied_sm_clock(1) is None
+    assert not gpu_clocks.reset_sm_clock(1)
+
+
+@pytest.mark.parametrize("rootless", [False, True])
+@pytest.mark.parametrize("judge", [False, True])
+def test_scoped_docker_device_and_group(hardware, tmp_path, rootless, judge):
+    executor = DockerExecutor("test", gpu_indices=(1,))
+    executor._rootless_daemon = rootless
+    req = ExecRequest(
+        "task",
+        work_dir=tmp_path,
+        argv=("true",),
+        resources_dir=tmp_path / "resources" if judge else None,
+    )
+    opts = executor._build_container_kwargs(
+        req, ["true"], {"ROCR_VISIBLE_DEVICES": UUIDS[0]}, ["1"]
+    )
+    assert opts["environment"]["ROCR_VISIBLE_DEVICES"] == UUIDS[1]
+    assert opts["runtime"] == "runc"
+    assert opts["cap_drop"] == ["ALL"]
+    assert "device_requests" not in opts and "cap_add" not in opts
+    assert opts["devices"] == [
+        f"{dev}:{dev}:rw" for dev in [rocm.DEV / "kfd", hardware[1].render]
+    ]
+    assert opts["group_add"] == [str(os.getgid())]
+    assert ("user" not in opts) == rootless
+    assert executor._query_gpu_smi("1") == ("AMD Instinct MI355X", "6.16.13")
+
+
+def test_scoped_kfd_topology_permission(hardware, monkeypatch):
+    read = Path.read_text
+    hidden = rocm.KFD / "topology/nodes/1/gpu_id"
+
+    def protected(path, *args, **kwargs):
+        if path == hidden:
+            raise PermissionError
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", protected)
+    with pytest.raises(PermissionError):
+        rocm.visible_devices()
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", UUIDS[1])
+    assert rocm.visible_devices() == [hardware[1]]
+
+
+def test_lock_and_lease_see_same_rocm_devices(hardware, tmp_path, monkeypatch):
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", UUIDS[1])
+    with gpu_lease.exclusive_gpus(gpu_indices=(0, 1), lock_dir=tmp_path) as gpus:
+        assert list(gpus) == [1]
+        assert gpu_locks.is_card_locked_elsewhere(1, tmp_path)
+        assert not gpu_locks.is_card_locked_elsewhere(0, tmp_path)
+    assert not gpu_locks.is_card_locked_elsewhere(1, tmp_path)
+
+
+def _torch(events, ms=0.025):
+    class Event:
+        def __init__(self, enable_timing):
+            assert enable_timing
+            self.number = len(events)
+            events.append("created")
+
+        def record(self, stream):
+            assert stream == "gpu-stream"
+            events.append(f"event{self.number}")
+
+        def elapsed_time(self, end):
+            assert self.number == 0 and end.number == 1
+            events.append("elapsed")
+            return ms
+
+    def zeros(size, dtype, device):
+        assert device == "cuda:0" and size == hip_timer.SWEEP_BYTES
+        return SimpleNamespace(add_=lambda n: events.append("sweep"))
+
+    return SimpleNamespace(
+        version=SimpleNamespace(hip="7.2"),
+        uint8=int,
+        zeros=zeros,
+        cuda=SimpleNamespace(
+            current_stream=lambda device: "gpu-stream",
+            Event=Event,
+            synchronize=lambda device: events.append("sync"),
+        ),
+    )
+
+
+def test_hip_timer_brackets_only_device_operation():
+    log = []
+    timer = hip_timer.HipTimer(_torch(log), "cuda:0")
+    assert log == ["created", "created", "event0", "event1", "sync"]
+    log.clear()
+
+    def call():
+        log.append("kernel")
+
+    def invoke(measure_call=None):
+        log.append("input")
+        if measure_call:
+            measure_call(call, ())
+        else:
+            call()
+        log.append("validate")
+
+    assert timer.measure_batch(invoke, warmup=1, iters=2) == [0.025, 0.025]
+    timed = [
+        "input",
+        "sweep",
+        "event0",
+        "kernel",
+        "event1",
+        "validate",
+        "sync",
+        "elapsed",
+    ]
+    assert log == ["input", "kernel", "validate"] + timed * 2
+    log.clear()
+    assert timer.measure(call, warmup=1, iters=2) == [0.025, 0.025]
+    assert (
+        log
+        == ["kernel", "sync"]
+        + ["sweep", "event0", "kernel", "event1", "sync", "elapsed"] * 2
+    )
+
+
+@pytest.mark.parametrize("ms", [0, -1, float("nan"), float("inf")])
+def test_hip_timer_rejects_invalid_samples_without_fallback(ms):
+    timer = hip_timer.HipTimer(_torch([], ms), "cuda:0")
+    with pytest.raises(RuntimeError, match="invalid time"):
+        timer.measure(lambda: None, warmup=0, iters=1)
+
+
+def test_report_uses_hip_version_from_consistent_measurements(tmp_path):
+    task = Task.load(ROOT / "examples/rocm/residual_pair", language="triton")
+    rows = [
+        {
+            "id": f"t{n}",
+            "axes": {"tokens": n},
+            "passed": True,
+            "speedup": 1.25,
+            "timing_mode": "cuda_graph",
+            "timer_backend": "hip_event",
+            "torch_hip_version": "7.18.26481",
+        }
+        for n in [16, 4096]
+    ]
+    raw = RawResult(rows, "a" * 64, "sha256:" + "b" * 64, "MI355X", "6.16", "unknown")
+    (tmp_path / "kernel.py").write_text("def run(*args): pass\n")
+
+    def report():
+        return evaluate(
+            SubmissionSpec("a", task.spec, "kernel.py"),
+            tmp_path,
+            ["kernel.py"],
+            lambda *a: raw,
+            created_at_utc="2026-12-30T00:00:00Z",
+        )
+
+    result = report()
+    validate_report(result)
+    assert result.provenance.timer_backend == "hip_event"
+    assert result.provenance.cuda_version == "HIP 7.18.26481"
+    rows[0]["timer_backend"] = "cupti"
+    with pytest.raises(InvalidReport, match="inconsistent timer_backend"):
+        report()
+    rows[0]["timer_backend"] = "hip_event"
+    rows[0]["torch_hip_version"] = "bad"
+    with pytest.raises(InvalidReport, match="inconsistent torch_hip_version"):
+        report()
+    rows[1]["torch_hip_version"] = "bad"
+    with pytest.raises(InvalidReport, match="invalid torch_hip_version"):
+        report()
+
+
+def test_native_worker_keeps_the_grant_and_refuses_clock_control(
+    hardware, tmp_path, monkeypatch
+):
+    import asyncio
+    import sys
+
+    from kda.backends.native import NativeExecutor
+
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", UUIDS[1])
+    executor = NativeExecutor(
+        sys.executable, lease_gpus=False, env={"HIP_VERSION": "7.2"}
+    )
+    check = (
+        "import os\n"
+        "assert os.environ['KDA_GPU_BACKEND'] == 'rocm'\n"
+        f"assert os.environ['ROCR_VISIBLE_DEVICES'] == {UUIDS[1]!r}\n"
+        "assert 'HIP_VISIBLE_DEVICES' not in os.environ\n"
+        "assert 'CUDA_VISIBLE_DEVICES' not in os.environ\n"
+    )
+
+    async def run():
+        try:
+            request = ExecRequest(
+                "attempt",
+                work_dir=tmp_path,
+                argv=(sys.executable, "-c", check),
+                env={"ROCR_VISIBLE_DEVICES": UUIDS[0], "KDA_GPU_BACKEND": "cuda"},
+            )
+            completed = await executor.execute(request)
+            assert completed.exit_code == 0
+            assert completed.provenance.cuda_version == "HIP 7.2"
+            refused = await executor.execute(
+                ExecRequest(
+                    "clock", work_dir=tmp_path, argv=("true",), lock_clock_mhz=1300
+                )
+            )
+            assert refused.exit_code == 4 and "ROCm" in refused.error_note
+        finally:
+            await executor.aclose()
+
+    asyncio.run(run())

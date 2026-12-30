@@ -47,6 +47,7 @@ else:
 from kda.datasets import datasets_root
 
 from .. import docker_daemon, gpu_clocks, gpu_locks
+from ..harness import rocm
 from .executor import (
     DATASETS_DIR,
     DEFAULT_CONTAINER_PYTHON,
@@ -120,6 +121,7 @@ class DockerExecutor(LocalGpuExecutor):
         gpus: Iterable[str] | None = None,
         gpu_indices: Iterable[int | str] | None = None,
         lock_dir: Path | None = None,
+        python: str = DEFAULT_CONTAINER_PYTHON,
         foreign_poll_interval: float = 5.0,
         recheck_interval: float = 1.0,
     ) -> None:
@@ -134,6 +136,7 @@ class DockerExecutor(LocalGpuExecutor):
             recheck_interval=recheck_interval,
         )
         self.image = image
+        self.python = python
         self._client: docker.DockerClient | None = client
         self._client_lock = threading.Lock()
         self._rootless_daemon: bool | None = None
@@ -207,6 +210,12 @@ class DockerExecutor(LocalGpuExecutor):
             entry.partition("=")[::2]
             for entry in (attrs.get("Config") or {}).get("Env") or ()
         )
+        if rocm.enabled():
+            return _Image(
+                id=image_id,
+                pythonpath=env.get("PYTHONPATH", ""),
+                cuda_version=rocm.runtime_version(env) or "ROCm (version unknown)",
+            )
         release = re.match(r"\d+\.\d+", env.get("CUDA_VERSION", ""))
         return _Image(
             id=image_id,
@@ -287,8 +296,16 @@ class DockerExecutor(LocalGpuExecutor):
                 "PYTHONDONTWRITEBYTECODE": "1",
                 **env,
             }
-            if rootless:
+            if rocm.enabled():
                 exec_kwargs: dict[str, object] = {
+                    "command": list(argv),
+                    **rocm.docker_kwargs(gpus, base_env),
+                    "tmpfs": {"/tmp": "rw,exec,mode=1777"},
+                }
+                if not rootless:
+                    exec_kwargs["user"] = f"{os.getuid()}:{os.getgid()}"
+            elif rootless:
+                exec_kwargs = {
                     "command": list(argv),
                     **self._rootless_gpus(gpus, base_env),
                     "tmpfs": {"/tmp": "rw,exec,mode=1777"},
@@ -335,7 +352,16 @@ class DockerExecutor(LocalGpuExecutor):
                 "UV_CACHE_DIR": "/tmp/uv-cache",
                 **env,
             }
-            if rootless:
+            if rocm.enabled():
+                exec_kwargs = {
+                    "command": list(argv),
+                    **rocm.docker_kwargs(gpus, base_env),
+                    "cap_drop": ["ALL"],
+                    "security_opt": ["no-new-privileges"],
+                }
+                if not rootless:
+                    exec_kwargs["user"] = f"{os.getuid()}:{os.getgid()}"
+            elif rootless:
                 exec_kwargs = {
                     "command": list(argv),
                     **self._rootless_gpus(gpus, base_env),
@@ -371,6 +397,8 @@ class DockerExecutor(LocalGpuExecutor):
             if not request.allow_network:
                 kwargs["network_mode"] = "none"
 
+        if rocm.enabled():
+            kwargs["runtime"] = "runc"
         if mounts:
             kwargs["mounts"] = mounts
         if len(gpus) > 1:
@@ -435,7 +463,7 @@ class DockerExecutor(LocalGpuExecutor):
         paths = ExecPaths(
             workspace="/workspace" if judge_mode else request.work_mount,
             resources=DEFAULT_RESOURCES_MOUNT if judge_mode else None,
-            python=DEFAULT_CONTAINER_PYTHON,
+            python=self.python,
         )
         argv, env, dropped = resolve_exec_command(
             request, paths, base_pythonpath=image.pythonpath

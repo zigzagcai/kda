@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import gpu_clocks, gpu_locks
+from ..harness import rocm
 from .executor import (
     DEFAULT_EXEC_HOOKS,
     AttemptOutcome,
@@ -119,6 +120,9 @@ class LocalGpuExecutor:
         elif gpus is None:
             gpus = map(str, _gpu_lease().visible_gpu_indices(cuda_python=cuda_python))
         self._pool = list(dict.fromkeys(gpus))
+        if rocm.enabled() and self._pool:
+            # A job or an explicit --gpus list cannot widen an allocation.
+            rocm.selected_devices(self._pool)
         self._free = list(self._pool)
         self._lock_dir = Path(lock_dir or gpu_locks.DEFAULT_LOCK_DIR)
         self._card_locks: dict[str, int] = {}
@@ -140,7 +144,10 @@ class LocalGpuExecutor:
 
     @staticmethod
     def _query_gpu_smi(gpu: str) -> tuple[str, str]:
-        """``(model, driver version)`` of one card, ``"unknown"`` where nvidia-smi is silent."""
+        """Model and driver of one physical card."""
+        if rocm.enabled():
+            (card,) = rocm.selected_devices([gpu])
+            return card.model, rocm.driver_version()
         try:
             out = subprocess.run(
                 [
@@ -188,6 +195,10 @@ class LocalGpuExecutor:
                 f"has {self.capacity}"
             )
         mhz = request.lock_clock_mhz
+        if mhz is not None and rocm.enabled():
+            note = "ROCm clock locking is unavailable. Omit --lock-clock."
+            hooks.on_status(QueueUpdate(backend=self.backend, phase="configuring", note=note))
+            return ExecResult(exit_code=gpu_clocks.NO_PERMISSION, clock_answered=True, error_note=note)
         if mhz is not None and gpu_clocks.valid_mhz(mhz) is None:
             note = f"--lock-clock takes MHz from 1 to {gpu_clocks.MAX_MHZ}"
             hooks.on_status(

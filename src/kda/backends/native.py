@@ -38,6 +38,7 @@ from typing import Literal
 from kda.datasets import datasets_root
 
 from .. import gpu_clocks
+from ..harness import rocm
 from .executor import (
     DATASETS_DIR,
     MAX_JOB_TIMEOUT_S,
@@ -190,7 +191,10 @@ class NativeExecutor(LocalGpuExecutor):
         self.env = {str(k): str(v) for k, v in (env or {}).items()}
         self.pin_environment = pin_environment
         self.lease_gpus = lease_gpus
-        if not lease_gpus:
+        if not lease_gpus and rocm.enabled():
+            (card,) = rocm.visible_devices()
+            gpus, gpu_indices = [str(card.index)], None
+        elif not lease_gpus:
             visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
             gpus, gpu_indices = [visible.split(",")[0].strip() or "0"], None
         super().__init__(
@@ -285,7 +289,28 @@ class NativeExecutor(LocalGpuExecutor):
         _lock_readonly_tree(view)
 
     def _query_provenance(self, gpu: str) -> ExecProvenance:
-        if self._cuda_version is None:
+        if self._cuda_version is None and rocm.enabled():
+            self._cuda_version = rocm.runtime_version(self._toolchain_env())
+            if self._cuda_version is None:
+                self._cuda_version = "ROCm (version unknown)"
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    hip = subprocess.run(
+                        [
+                            str(self.python),
+                            "-I",
+                            "-c",
+                            "import torch; print(torch.version.hip)",
+                        ],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=QUERY_TIMEOUT_S,
+                        env=self._toolchain_env(),
+                    ).stdout.strip()
+                    self._cuda_version = (
+                        rocm.runtime_version({"HIP_VERSION": hip}) or self._cuda_version
+                    )
+        elif self._cuda_version is None:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 nvcc_out = subprocess.run(
                     ["nvcc", "--version"],
@@ -423,11 +448,15 @@ class NativeExecutor(LocalGpuExecutor):
                     **req_env,
                     "PYTHONDONTWRITEBYTECODE": "1",
                 }
-                if self.lease_gpus:
+                if rocm.enabled():
+                    env = rocm.child_env(rocm.selected_devices(lease.gpus), env)
+                elif self.lease_gpus:
                     env["CUDA_VISIBLE_DEVICES"] = ",".join(device_ids(lease.gpus))
                 elif "CUDA_VISIBLE_DEVICES" in os.environ:
                     env["CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
-                if applied is not None:  # only a clock every card read back after the lock
+                if (
+                    applied is not None
+                ):  # only a clock every card read back after the lock
                     env[gpu_clocks.ENV] = str(applied)
                 cwd = resolve_working_dir(work, request.cwd)
                 Path(cwd).mkdir(parents=True, exist_ok=True)

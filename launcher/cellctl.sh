@@ -133,6 +133,7 @@ cell="$(realpath -m "$cell")"
 [[ -f "$cell/cell.env" ]] || { echo "cellctl: $cell/cell.env missing" >&2; exit 1; }
 # shellcheck disable=SC1091
 source "$cell/cell.env"
+export KDA_GPU_BACKEND="${KDA_GPU_BACKEND:-cuda}"
 backend="${BACKEND:?}"
 case "$backend" in
   docker|dedicated|kcoral|slurm) ;;
@@ -290,14 +291,33 @@ with _ledger_lock(ledger):
         with ledger.open("w", newline="") as output:
             csv.writer(output).writerow(LEDGER_COLUMNS)
 PY
-    gpu_uuid="$(nvidia-smi -i "$GPU" --query-gpu=uuid --format=csv,noheader)"
+    local -a device_args
+    if [[ "$KDA_GPU_BACKEND" == rocm ]]; then
+      local mapped
+      mapped="$("$PY" - "$GPU" <<'PY'
+import sys
+from kda.harness import rocm
+config = rocm.docker_kwargs([sys.argv[1]], {})
+print(config["environment"]["ROCR_VISIBLE_DEVICES"])
+print(*(f"--device={path}" for path in config["devices"]), sep="\n")
+print(*(f"--group-add={gid}" for gid in config["group_add"]), sep="\n")
+PY
+)" || return 1
+      mapfile -t device_args <<< "$mapped"
+      gpu_uuid="${device_args[0]}"
+      device_args=(--runtime runc "${device_args[@]:1}" -e KDA_GPU_BACKEND=rocm
+        -e "ROCR_VISIBLE_DEVICES=$gpu_uuid")
+    else
+      gpu_uuid="$(nvidia-smi -i "$GPU" --query-gpu=uuid --format=csv,noheader)"
+      device_args=(-e "CUDA_VISIBLE_DEVICES=$gpu_uuid" -e "NVIDIA_VISIBLE_DEVICES=$gpu_uuid")
+    fi
     [[ "$gpu_uuid" == GPU-* && "$gpu_uuid" != *$'\n'* ]] || { echo "cellctl: cannot resolve GPU $GPU" >&2; return 1; }
     mkdir -p "$judge/work" "$cells_root/.judge/per_workload" "$cells_root/.judge/accuracy"
     # The judge shares this container with the agent it judges. launch.py keeps every agent turn out
     # of /opt/kda-source (the judge and the task, with its holdouts) and /judge (all it keeps), and
     # of nothing else mounted here: whatever is the judge's goes under one of those two.
     runtime_args=(
-      -e "CUDA_VISIBLE_DEVICES=$gpu_uuid" -e "NVIDIA_VISIBLE_DEVICES=$gpu_uuid"
+      "${device_args[@]}"
       -e PYTHONDONTWRITEBYTECODE=1
       -v "/tmp/kda-gpu-locks/gpu-$GPU.lock:/run/kda-gpu.lock"
       -v "$ROOT/src:/opt/kda-source/src:ro"
@@ -309,7 +329,9 @@ PY
       -v "$cells_root/.judge/per_workload:/judge/per_workload"
       -v "$cells_root/.judge/accuracy:/judge/accuracy"
     )
-    if [[ "$as_user" == 0:0 ]]; then
+    if [[ "$KDA_GPU_BACKEND" == rocm ]]; then
+      runtime_args+=(--cap-drop ALL --security-opt no-new-privileges)
+    elif [[ "$as_user" == 0:0 ]]; then
       runtimes="$(docker info --format '{{json .Runtimes}}')" \
         || { echo "cellctl: cannot read the Docker daemon's runtimes" >&2; return 1; }
       if [[ "$runtimes" == *'"nvidia":'* ]]; then
@@ -342,7 +364,7 @@ PY
       --gpu "$gpu_uuid" --task "$TASK_ID" --task-dir "/opt/kda-source/task/$TASK_ID"
       --ledger /judge/ledger.csv --per-workload-dir /judge/per_workload
       -- bash /workspace/.boot/agent-entry.sh)
-    if [[ "$as_user" != 0:0 ]]; then
+    if [[ "$as_user" != 0:0 && "$KDA_GPU_BACKEND" != rocm ]]; then
       # Keep only the profiling capability after dropping to the workspace owner.
       # This permits NCU without changing the host driver's profiling policy.
       runtime_args+=(--user 0:0 --cap-add PERFMON)

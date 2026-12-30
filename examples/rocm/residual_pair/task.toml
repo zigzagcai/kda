@@ -1,0 +1,22 @@
+schema_version = 1
+name = "residual_pair"
+pack = "rocm"
+languages = ["triton"]
+gpu_count = 1
+
+[runtime]
+default = "kda:rocm"
+agent_image = "kda:rocm-agent"
+
+[eval]
+runner = "script"
+entry = "eval.py"
+prewarm = false
+timeout_s = 300
+
+[size_policy]
+axis = "tokens"
+large_min = 1024
+
+[workspace]
+baseline = "baseline.py"

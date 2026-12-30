@@ -17,6 +17,8 @@ from __future__ import annotations
 import os
 import subprocess
 
+from .harness import rocm
+
 # What a job sees when its card is locked.
 ENV = "LOCKED_GPU_CLOCK_MHZ"
 # gpu-run's exit status when the host does not allow locking (as the skills' run_on_exclusive_gpu.sh).
@@ -70,6 +72,8 @@ def lock_sm_clock(gpu: int | str, mhz: int) -> None:
       ClockLockDenied: the host does not let this user change clocks.
       ClockLockFailed: nvidia-smi failed otherwise; the card may be locked, so reset it.
     """
+    if rocm.enabled():
+        raise ClockLockDenied("ROCm clock locking is unavailable. Omit --lock-clock.")
     try:
         done = _smi(gpu, "-lgc", f"{mhz},{mhz}")
     except FileNotFoundError as exc:  # no sudo on this host
@@ -90,6 +94,8 @@ def applied_sm_clock(gpu: int | str) -> int | None:
     A card holds a locked clock even when idle, and snaps a request to one of its supported clocks (an H200
     locked 1501 at 1515 and anything above 1830 at 1830), so this is the clock the job really gets.
     """
+    if rocm.enabled():
+        return None
     try:
         done = subprocess.run(
             ["nvidia-smi", "-i", str(gpu), "--query-gpu=clocks.sm", "--format=csv,noheader,nounits"],
@@ -108,6 +114,8 @@ def applied_sm_clock(gpu: int | str) -> int | None:
 
 def reset_sm_clock(gpu: int | str) -> bool:
     """Undo :func:`lock_sm_clock` on card ``gpu``; whether it worked."""
+    if rocm.enabled():
+        return False
     try:
         return _smi(gpu, "-rgc").returncode == 0
     except (OSError, subprocess.TimeoutExpired):

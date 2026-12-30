@@ -1,0 +1,7 @@
+[project]
+name = "kda-rocm-workspace"
+version = "0.1.0"
+requires-python = ">=3.12"
+# The ROCm image supplies a matching torch, Triton, NumPy and safetensors.
+# Use its interpreter and uv run --no-sync. Never resolve a CUDA wheel here.
+dependencies = []

@@ -250,7 +250,8 @@ def run_layered_benchmark(
     print(f"device: {device}")
     print(f"environment: {common.capture_environment(device)}")
     print(f"warmup/iters/trials: {warmup}/{iters}/{trials}")
-    print(f"CUPTI timing mode: {timing_mode}")
+    timer_label = "HIP events" if common.rocm.enabled(torch) else "CUPTI"
+    print(f"{timer_label} timing mode: {timing_mode}")
     print()
 
     correctness_fn = baseline_fn if reference_fn is None else reference_fn
@@ -485,6 +486,9 @@ def run_layered_benchmark(
         common.summarize(rows, group_axis, advisory=advisory_summary)
         for row in rows:
             row["timing_mode"] = timing_mode
+            if common.rocm.enabled(torch):
+                row["timer_backend"] = common.hip_timer.NAME
+                row["torch_hip_version"] = str(torch.version.hip)
         if log_accuracy:
             details = []
             for idx, entry in enumerate(workloads):
@@ -964,7 +968,7 @@ def run_task(
         if prewarm_fn is None:
             return None
         if not common.torch.cuda.is_available():
-            raise RuntimeError("CUDA is required")
+            raise RuntimeError("A CUDA or ROCm GPU is required")
         device = common.choose_device(args.device)
         if setup_device_fn is not None:
             setup_device_fn(device)
@@ -977,7 +981,7 @@ def run_task(
         return None
 
     if not common.torch.cuda.is_available():
-        raise RuntimeError("CUDA is required")
+        raise RuntimeError("A CUDA or ROCm GPU is required")
 
     device = common.choose_device(args.device)
     if setup_device_fn is not None:

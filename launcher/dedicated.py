@@ -20,6 +20,7 @@ from types import MappingProxyType
 # The launcher and package are mounted read-only; runtime images need no KDA install.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from kda.harness import rocm
 from kda.judge.runner import EvaluationError
 from kda.judge.server import build_native_server
 from kda.tasks import TaskCatalog, load_task_toml, resolve_task
@@ -129,7 +130,15 @@ def paused_children():
 
 
 def require_idle_gpu(uuid: str) -> None:
-    """Fail closed: pausing a CUDA process does not free its GPU resources."""
+    """Fail closed: pausing a process does not free its GPU resources."""
+    if rocm.enabled():
+        cards = rocm.visible_devices()
+        if len(cards) != 1 or cards[0].uuid != uuid:
+            raise EvaluationError("dedicated ROCm GPU does not match the allocation")
+        if rocm.compute_pids(cards[0]):
+            raise EvaluationError("GPU still has ROCm processes")
+        return
+
     import pynvml
 
     pynvml.nvmlInit()
@@ -188,6 +197,8 @@ def run(args) -> int:
             "PATH",
             "LD_LIBRARY_PATH",
             "CUDA_HOME",
+            "ROCM_PATH",
+            "HIP_PATH",
             "PYTHONPATH",
             "VIRTUAL_ENV",
             "TVM_LIBRARY_PATH",

@@ -52,7 +52,13 @@ class Task:
             )
         return cls(spec=spec, language=profile)
 
-    def setup(self, work_dir: Path, skills: Iterable[str] = ()) -> None:
+    def setup(
+        self,
+        work_dir: Path,
+        skills: Iterable[str] = (),
+        *,
+        gpu_backend: str | None = None,
+    ) -> None:
         # TASK.md says what the task is, rendered with the selected language's
         # {language.*} fragments; how to work (environment, GPU jobs, benchmark
         # and record policy) is the workspace's one repo/AGENTS.md, which also
@@ -62,4 +68,5 @@ class Task:
         (work_dir / "TASK.md").write_text(
             text.format_map({"language": self.language}), encoding="utf-8"
         )
-        stage_task_workspace(self.spec, work_dir, agents_section(skills))
+        options = {} if gpu_backend is None else {"gpu_backend": gpu_backend}
+        stage_task_workspace(self.spec, work_dir, agents_section(skills), **options)

@@ -31,6 +31,7 @@ from pathlib import Path
 
 from kda.backends import ExecutorConfigError, SlurmConfig
 from kda.gpu_locks import parse_gpu_indices
+from kda.harness import rocm
 from kda.skills import (
     GPU_TARGETS,
     SKILLS,
@@ -49,6 +50,18 @@ FLOW = "ralph_loop_offline"
 LANGUAGE = "cuda"
 DURATION_S = 12 * 3600
 GRACE_S = 600
+
+
+def rocm_gpus(indices: str | None) -> str:
+    """Resolve local KFD ordinals at staging. Check them again when executing."""
+    cards = (
+        rocm.selected_devices(parse_gpu_indices(indices))
+        if indices is not None
+        else rocm.visible_devices()
+    )
+    if not cards or any(card.arch != "gfx950" for card in cards):
+        raise ValueError("--gpu mi355x requires visible gfx950 GPUs")
+    return ",".join(str(card.index) for card in cards)
 
 
 def host_gpus() -> str:
@@ -176,7 +189,15 @@ def state_gpu(cell: Path, gpu: str, backend: str = "docker") -> None:
     if heading not in text:
         raise SystemExit("stage_cells: AGENTS.md no longer has a '## GPU jobs' section")
     target = GPU_TARGETS[gpu]
-    where = f"NVIDIA {gpu.upper()} (compute capability {target.capability}; build for {target.arch})"
+    if gpu == "mi355x":
+        where = f"AMD Instinct MI355X ({target.capability}, {target.arch}) with PyTorch on ROCm"
+        if backend == "dedicated":
+            text = text.replace(
+                "uv run --no-sync ncu ... python ...", "rocprofv3 -- python ..."
+            )
+            text = text.replace("background CUDA processes", "background HIP processes")
+    else:
+        where = f"NVIDIA {gpu.upper()} (compute capability {target.capability}; build for {target.arch})"
     if backend in ("kcoral", "slurm") and gpu in _REMOTE_AARCH64:
         where += ". Their hosts are aarch64: build programs that run there inside the job, not in this container"
     text = text.replace(heading, f"{heading}GPU jobs run on {where}.\n\n", 1)
@@ -218,7 +239,8 @@ def stage(
     args: argparse.Namespace,
     shown: Path,
 ) -> None:
-    task.setup(cell, skills)
+    gpu_backend = "rocm" if args.gpu == "mi355x" else "cuda"
+    task.setup(cell, skills, gpu_backend=gpu_backend)
     if args.backend == "dedicated":
         direct_gpu_workspace(cell)
     elif args.backend in ("kcoral", "slurm"):
@@ -243,7 +265,7 @@ def stage(
     datasets = ",".join(task.spec.datasets)
     (cell / ".claude" / "projects").mkdir(parents=True)
 
-    remote_lines = ""
+    remote_lines = "KDA_GPU_BACKEND=rocm\n" if gpu_backend == "rocm" else ""
     if args.kcoral_url:
         remote_lines += f"KCORAL_URL={shlex.quote(args.kcoral_url)}\n"
     if args.slurm_config:
@@ -313,8 +335,7 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument(
         "--language",
-        default=LANGUAGE,
-        help="kernel language: cuda, cute, triton, tilelang or tirx (default: %(default)s)",
+        help="kernel language (default: triton on MI355X, cuda otherwise)",
     )
     parser.add_argument(
         "--backend",
@@ -399,12 +420,26 @@ def main(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
 
+    amd = args.gpu == "mi355x"
+    if amd and args.backend not in ("docker", "dedicated"):
+        parser.error(
+            "MI355X requires --backend docker or dedicated with local KFD access"
+        )
+    if args.language is None:
+        args.language = "triton" if amd else LANGUAGE
+    if amd and args.language in ("cuda", "cute"):
+        parser.error("MI355X requires a ROCm-compatible language such as triton")
     root = args.cells_root.resolve()
     refs = [*args.task_ids, *args.task]
     tasks = _resolve_requested_tasks(refs, args.tasks_dir, args.language)
 
     remote = None
-    if args.backend in ("docker", "dedicated"):
+    if amd:
+        try:
+            args.gpus = rocm_gpus(args.gpus)
+        except (ValueError, OSError, RuntimeError) as exc:
+            parser.error(str(exc))
+    elif args.backend in ("docker", "dedicated"):
         args.gpus = args.gpus or host_gpus()
     if args.backend == "dedicated":
         try:

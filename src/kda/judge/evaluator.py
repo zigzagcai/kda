@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -337,17 +338,36 @@ def evaluate(
     ):
         # A missing row would otherwise just leave the score to the others.
         raise InvalidReport("the run did not time every timed judge-only row")
-    timing_mode = raw.rows[0].get("timing_mode") if raw.rows else None
-    if any(row.get("timing_mode") != timing_mode for row in raw.rows):
-        raise InvalidReport("inconsistent timing_mode across workloads")
+
+    def shared_field(name: str) -> str | None:
+        first = raw.rows[0].get(name) if raw.rows else None
+        if any(row.get(name) != first for row in raw.rows):
+            raise InvalidReport(f"inconsistent {name} across workloads")
+        return first
+
+    timing_mode = shared_field("timing_mode")
+    timer_backend = shared_field("timer_backend")
+    # Prefer the PyTorch build in the authenticated measurements. An image
+    # label may be absent or describe a different version of the toolkit.
+    runtime = raw.cuda_version
+    hip = shared_field("torch_hip_version")
+    if hip is not None:
+        if (
+            timer_backend != "hip_event"
+            or not isinstance(hip, str)
+            or not re.fullmatch(r"\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z._-]+)?", hip)
+        ):
+            raise InvalidReport("invalid torch_hip_version in measurements")
+        runtime = f"HIP {hip}"
     provenance = Provenance(
         benchmarks_sha=raw.benchmarks_sha,
         timing_mode=timing_mode,
+        timer_backend=timer_backend,
         artifact_digest=artifact_digest(submission_dir, relpaths),
         judge_image_digest=raw.image_digest,
         gpu_model=raw.gpu_model,
         driver_version=raw.driver_version,
-        cuda_version=raw.cuda_version,
+        cuda_version=runtime,
     )
     return build_report(
         submission_id=spec.submission_id,

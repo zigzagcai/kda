@@ -741,3 +741,34 @@ def test_a_slurm_config_says_which_runtime_its_image_holds(stage_cells, tmp_path
         stage_cells.main([*argv, "--slurm-config", str(config())])
     sglang = config(runtime="kda:sglang")
     assert stage_cells.main([*argv, "--slurm-config", str(sglang)]) == 0
+
+
+@pytest.mark.parametrize("backend", ["docker", "dedicated"])
+def test_mi355x_stages_rocm_without_nvidia_instructions(
+    stage_cells, tmp_path, monkeypatch, backend
+):
+    root = tmp_path / "experiment"
+    monkeypatch.setattr(
+        stage_cells.rocm,
+        "visible_devices",
+        lambda: [
+            stage_cells.rocm.Device(
+                3, 25, "GPU-00000000000000ab", tmp_path, tmp_path, "gfx950"
+            )
+        ],
+    )
+    task = ROOT / "examples/rocm/residual_pair"
+    args = [str(root), "s1", str(task), "--gpu", "mi355x", "--backend", backend]
+    assert stage_cells.main(args) == 0
+    (cell,) = root.glob("*/*/*/s1")
+    env = _env(cell)
+    assert env["GPU"] == "3" and env["KDA_GPU_BACKEND"] == "rocm"
+    assert env["SKILLS"] == "gfx950-hardware"
+    assert env["IMAGE"] == "kda:rocm"
+    assert "Triton" in (cell / "TASK.md").read_text()
+    agents = (cell / "repo/AGENTS.md").read_text()
+    assert "AMD Instinct MI355X" in agents and "gfx950" in agents
+    assert "rocprofv3" in agents and "nvidia-smi" not in agents and "ncu" not in agents
+    assert "cupti" not in (cell / "repo/pyproject.toml").read_text()
+    with pytest.raises(SystemExit):
+        stage_cells.main([*args, "--gpus", "2"])

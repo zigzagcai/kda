@@ -49,6 +49,11 @@ ARTIFACT_SKIP_DIRS: frozenset[str] = frozenset(
 _BROKER_ENV: frozenset[str] = frozenset(
     {
         "CUDA_VISIBLE_DEVICES",
+        "KDA_GPU_BACKEND",
+        "ROCR_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "GPU_DEVICE_ORDINAL",
+        "HSA_OVERRIDE_GFX_VERSION",
         gpu_clocks.ENV,
         "HOME",
         "USER",

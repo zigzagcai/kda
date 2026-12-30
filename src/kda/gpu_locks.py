@@ -9,7 +9,7 @@ queue. They share a filesystem ``flock`` domain instead: one advisory lock file 
 card in a common directory (:data:`DEFAULT_LOCK_DIR`). A card whose lock is held by
 the other process is treated exactly like a card carrying a foreign compute
 process — skipped, never co-tenanted — so cell timing and judge timing never land
-on the same physical GPU. The NVML foreign-process probe lives here once so both
+on the same physical GPU. The KFD or NVML foreign-process probe lives here once so both
 sides screen cards identically.
 """
 
@@ -20,6 +20,8 @@ import os
 import sys
 from collections.abc import Iterable
 from pathlib import Path
+
+from .harness import rocm
 
 # One directory, shared by the broker and every judge on this host, so a card
 # locked by either is visible to the other.
@@ -66,27 +68,14 @@ def foreign_pids(gpu_index, container_id: str | None = None) -> list[int]:
     """Compute PIDs on the card, excluding our own job container.
 
     ``container_id`` (when given) drops PIDs whose cgroup names that container, so
-    a job never counts itself as interference. Fails open (returns ``[]``) without
-    NVML so GPU-less hosts (tests/CI) still run — with no interference guard.
+    a job never counts itself as interference. CUDA retains its historical
+    best-effort NVML check. ROCm requires readable KFD process accounting.
     """
-    global _nvml_warned
-    try:
-        import pynvml
-
-        pynvml.nvmlInit()
-        try:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(int(gpu_index))
-            pids = [p.pid for p in pynvml.nvmlDeviceGetComputeRunningProcesses(handle)]
-        finally:
-            pynvml.nvmlShutdown()
-    except Exception:  # noqa: BLE001 - NVML is optional on CPU-only hosts.
-        if not _nvml_warned:
-            _nvml_warned = True
-            sys.stderr.write(
-                "kda: NVML probe unavailable; foreign-process detection disabled\n"
-            )
-        return []
-
+    if rocm.enabled():
+        (card,) = rocm.selected_devices([gpu_index])
+        pids = rocm.compute_pids(card)
+    else:
+        pids = _nvml_pids(gpu_index)
     if container_id is None:
         return pids
     foreign = []
@@ -141,3 +130,23 @@ def is_card_locked_elsewhere(gpu, lock_dir: Path = DEFAULT_LOCK_DIR) -> bool:
         return True
     unlock_card(fd)
     return False
+
+
+def _nvml_pids(gpu_index) -> list[int]:
+    global _nvml_warned
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(int(gpu_index))
+            return [p.pid for p in pynvml.nvmlDeviceGetComputeRunningProcesses(handle)]
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:  # noqa: BLE001 - NVML is optional on CPU-only hosts.
+        if not _nvml_warned:
+            _nvml_warned = True
+            sys.stderr.write(
+                "kda: NVML probe unavailable; foreign-process detection disabled\n"
+            )
+        return []

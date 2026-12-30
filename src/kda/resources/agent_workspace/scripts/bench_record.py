@@ -25,6 +25,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -69,6 +70,20 @@ FIELDS = [
 
 
 def gpu_name() -> str:
+    if (
+        os.environ.get("KDA_GPU_BACKEND") == "rocm"
+        or "ROCR_VISIBLE_DEVICES" in os.environ
+        or "HIP_VISIBLE_DEVICES" in os.environ
+    ):
+        from kda.harness import rocm
+
+        if rocm.enabled():
+            return (
+                ", ".join(f"{gpu.model} {gpu.uuid}" for gpu in rocm.visible_devices())
+                or "unknown"
+            )
+    if not shutil.which("nvidia-smi"):
+        return "unknown"
     out = subprocess.run(
         ["nvidia-smi", "--query-gpu=name,uuid", "--format=csv,noheader"],
         check=False,
