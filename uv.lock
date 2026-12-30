@@ -590,19 +590,24 @@ dependencies = [
 name = "kernel-design-agents"
 version = "0.1.0"
 source = { editable = "." }
-default-groups = ["dev", "host", "wandb"]
+default-groups = ["cuda", "dev", "host", "wandb"]
 dependencies = [
     { name = "docker" },
     { name = "huggingface-hub" },
-    { name = "nvidia-ml-py" },
 ]
 
 [package.optional-dependencies]
+cuda = [
+    { name = "nvidia-ml-py" },
+]
 kcoral = [
     { name = "kcoral" },
 ]
 
 [package.dev-dependencies]
+cuda = [
+    { name = "nvidia-ml-py" },
+]
 dev = [
     { name = "pydantic" },
     { name = "pytest" },
@@ -622,11 +627,12 @@ requires-dist = [
     { name = "docker", specifier = ">=7.1.0" },
     { name = "huggingface-hub", specifier = ">=0.34" },
     { name = "kcoral", marker = "extra == 'kcoral'", git = "https://github.com/mlc-ai/kcoral.git?rev=dfcf30cce88d20d83ca892448722dd5fe1ab6f65" },
-    { name = "nvidia-ml-py", specifier = ">=13.610.43" },
+    { name = "nvidia-ml-py", marker = "extra == 'cuda'", specifier = ">=13.610.43" },
 ]
-provides-extras = ["kcoral"]
+provides-extras = ["cuda", "kcoral"]
 
 [package.metadata.requires-dev]
+cuda = [{ name = "nvidia-ml-py", specifier = ">=13.610.43" }]
 dev = [
     { name = "pydantic", specifier = ">=2" },
     { name = "pytest", specifier = ">=9.0.3" },

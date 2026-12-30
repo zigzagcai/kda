@@ -19,7 +19,7 @@ the interpreter already in the worker. Replace the UUID with an allocation
 from your scheduler and use a trusted, preferably digest-pinned image.
 
 ```sh
-uv sync --locked --no-default-groups --no-install-package nvidia-ml-py
+uv sync --locked --no-default-groups
 export KDA_GPU_BACKEND=rocm
 export ROCR_VISIBLE_DEVICES=GPU-0123456789abcdef
 export ROCM_IMAGE=rocm/atom-dev:nightly_202612281448
@@ -49,7 +49,7 @@ installation stages. Both builds use the repository root as context.
 The agent build needs an Ubuntu base with git, curl and ca-certificates.
 
 ```sh
-uv sync --locked --python 3.13 --no-install-package nvidia-ml-py
+uv sync --locked --python 3.13 --no-group cuda
 docker build -f runtimes/Dockerfile.rocm --build-arg BASE_IMAGE="$ROCM_IMAGE" -t kda:rocm .
 docker build -f runtimes/Dockerfile --build-arg BASE_IMAGE="$ROCM_IMAGE" \
     --build-arg GPU_TOOLCHAIN=kda:rocm -t kda:rocm-agent .

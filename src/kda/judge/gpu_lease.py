@@ -48,6 +48,17 @@ class NoGpuAvailable(RuntimeError):
     """Raised when no clean, unlocked GPU can be leased."""
 
 
+def _nvml():
+    try:
+        import pynvml
+    except ImportError as exc:
+        raise NoGpuAvailable(
+            "CUDA UUID resolution requires the cuda extra. "
+            "On AMD hosts set KDA_GPU_BACKEND=rocm."
+        ) from exc
+    return pynvml
+
+
 def visible_gpu_indices(*, cuda_python: Path | None = None) -> list[int]:
     """Physical GPU indices, within the runtime's visible allocation."""
     if rocm.enabled():
@@ -59,8 +70,6 @@ def visible_gpu_indices(*, cuda_python: Path | None = None) -> list[int]:
         # Slurm cgroups can renumber CUDA ordinals. Resolve the devices CUDA
         # actually sees through their UUIDs, then use physical NVML indices for
         # the shared locks and occupancy probes.
-        import pynvml
-
         if cuda_python is None:
             environment = os.environ.get("UV_PROJECT_ENVIRONMENT")
             cuda_python = (
@@ -86,7 +95,9 @@ def visible_gpu_indices(*, cuda_python: Path | None = None) -> list[int]:
         # The probe exits before occupancy is screened, so its CUDA contexts
         # cannot be mistaken for a foreign workload on the allocated cards.
         uuids = json.loads(probe.stdout)
-
+        if not uuids:
+            return []
+        pynvml = _nvml()
         pynvml.nvmlInit()
         try:
             return [
@@ -125,8 +136,7 @@ def gpu_uuids(gpus) -> list[str]:
     """The UUIDs of the cards at these physical indices."""
     if rocm.enabled():
         return [card.uuid for card in rocm.selected_devices(gpus)]
-    import pynvml
-
+    pynvml = _nvml()
     pynvml.nvmlInit()
     try:
         ids = [

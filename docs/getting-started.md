@@ -2,7 +2,10 @@
 
 Use Git and [uv](https://docs.astral.sh/uv/) to stage the built-in
 [Gated Delta Net prefill task](../tasks/mlsys26/gdn_prefill/) on a CPU.
-To run the agent, you also need Docker, a Blackwell GPU and a model account.
+This example runs with Docker, a Blackwell GPU and a model account.
+For AMD Instinct MI355X see the [ROCm setup](rocm.md).
+The default `uv sync` includes NVML. For a pip-based installation on
+NVIDIA hosts use `pip install '.[cuda]'` to include that dependency.
 
 ## 1. Stage the workspace
 

@@ -4,6 +4,7 @@
 """CPU-only checks for AMD admission, timing and KDA result provenance."""
 
 import os
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,6 +21,16 @@ from kda.tasks import Task
 
 ROOT = Path(__file__).resolve().parents[2]
 UUIDS = ("GPU-00000000000000ab", "GPU-00000000000000fe")
+
+
+def test_host_can_install_without_nvidia_packages():
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    project = config["project"]
+    assert all("nvidia" not in item for item in project["dependencies"])
+    cuda = project["optional-dependencies"]["cuda"]
+    assert any(item.startswith("nvidia-ml-py") for item in cuda)
+    assert config["dependency-groups"]["cuda"] == cuda
+    assert "cuda" in config["tool"]["uv"]["default-groups"]
 
 
 @pytest.fixture
