@@ -14,11 +14,13 @@ their declared languages and dependencies.
 | [kimi_k31_moe](../examples/rocm/kimi_k31_moe) | Sort routes, run two A16W4 expert projections and reduce the slots on a Kimi-K3.1-Pro TP8 shard | Serving AITER fused MoE with FlyDSL 0.6.0 |
 | [kimi_mxfp4](../examples/rocm/kimi_mxfp4) | Decode packed E2M1 values, scatter by inverse index and reduce nine weighted routes | Independent Triton implementation |
 | [kimi_moe](../examples/rocm/kimi_moe) | Run routing sort, quantization, two projections, gated SiLU and scatter/reduce | Synchronized FlyDSL implementation exported directly from the pinned commit |
+| [kimi_bm16](zty-bm16.md) | Run the small-batch BM16 path with inline quantization and deterministic route reduction | Synchronized FlyDSL with an ordered FP32 sum |
 
-The last two tasks target [zigzagcai/zty_FlyDSL on zty_dev_moe](https://github.com/zigzagcai/zty_FlyDSL/tree/c9e477e59005a72915c7d3b779761ee6c25bb489).
-Their shapes are fixed at 16,384 tokens, hidden size 7,168, intermediate
-size 512, 385 experts including one shared expert and nine routes. Both
-use synthetic inputs. Kimi-K3.1-Pro has different expert counts, routing
+The last three tasks target [zigzagcai/zty_FlyDSL on zty_dev_moe](https://github.com/zigzagcai/zty_FlyDSL/tree/c9e477e59005a72915c7d3b779761ee6c25bb489).
+They use synthetic inputs with hidden size 7,168, intermediate size 512,
+385 experts including one shared expert and nine routes. The scatter and
+full MoE tasks use 16,384 tokens. BM16 handles 4, 8, 16, 32, 64 and 128
+tokens. Kimi-K3.1-Pro has different expert counts, routing
 and intermediate dimensions. These numbers describe the branch's kernels
 only. Use the actual checkpoint and its own operators to evaluate a model.
 
@@ -127,11 +129,14 @@ export DEMO="$KDA/examples/rocm"
 
 "$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/tuned" --tuned
 "$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/xcd" --xcd
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/skip" --xcd-skip-padding
 for mode in cuda_graph eager; do
   "$PY" "$DEMO/judge.py" "$WORK/tuned-$mode" --task kimi_moe \
     --mode "$mode" --zty-checkout "$ZTY" --solution "$WORK/tuned"
   "$PY" "$DEMO/judge.py" "$WORK/xcd-$mode" --task kimi_moe \
     --mode "$mode" --zty-checkout "$ZTY" --solution "$WORK/xcd"
+  "$PY" "$DEMO/judge.py" "$WORK/skip-$mode" --task kimi_moe \
+    --mode "$mode" --zty-checkout "$ZTY" --solution "$WORK/skip"
 done
 ```
 
@@ -158,8 +163,11 @@ in `$WORK/moe` and `$WORK/tuned`. To repeat the check below, mount
 `--xcd` replays the [five edits](../examples/rocm/zty_xcd_edits.json) from
 the ATOM kernel agent on the synchronized baseline. It checks every edit
 target and the SHA-256 of the resulting module before writing any files.
-Choose either `--tuned` or `--xcd`. The latter already includes the GEMM2
-retile. Neither option changes the judge's baseline.
+`--xcd-skip-padding` replays the [second design](../examples/rocm/zty_xcd_skip_padding_edits.json)
+from the same initial package. It schedules GEMM1 tiles on a flat grid,
+prefetches sorted row IDs for GEMM2, skips stores for padded rows and
+overlaps three scale gathers. Both XCD variants include the GEMM2 retile.
+Select a single variant. The judge always builds the synchronized baseline.
 
 The [exporter](../examples/rocm/export_zty.py) reads a fixed list of Git
 blobs, including the original license. It extracts the five constants and
@@ -174,8 +182,9 @@ The source checkout stays unchanged.
 ## Compare full MoE in ATOM lowering
 
 Use `--atom-reference` to export a reference package from the same pinned
-Git objects as the native judge. This option selects full MoE. It can be
-used with `--tuned`, `--xcd` or your own subsequent edits to the solution.
+Git objects as the native judge. This option selects full MoE by default.
+For small batches, see the [ordered BM16 example](zty-bm16.md).
+The 16,384-token export also accepts `--tuned`, `--xcd` or `--xcd-skip-padding`.
 Choose two new, disjoint directories. Only the reference uses rewritten
 package-relative imports. This keeps helpers separate when both copies run
 in one Python process. The candidate has the same digest as a regular KDA
@@ -270,6 +279,23 @@ docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
   /demo/bench_zty_xcd.py /baseline /solution --index "$index" --out /out/report.json
 ```
 
+For a three-way comparison, add the following mount to `docker run`
+before `--entrypoint`, and the extra arguments to the probe command
+after `/solution`. Use a new output directory for each run.
+
+| Where | Arguments |
+| --- | --- |
+| Docker | `-v "$WORK/skip:/skip:ro"` |
+| Probe | `--skip-padding /skip --seed-base 327631` |
+
+The probe checks the newer candidate on the captured graph and compares
+both candidates with the baseline in eager mode. It replaces the shared
+expert's weights and scale bytes in both projections, then restores them
+without recapturing. With three implementations the probe cycles through
+all six permutations twice per timing mode. The report includes each
+round of samples, ratios over the synchronized baseline and ratios over
+the first XCD candidate. The optional seed base defaults to 95401.
+
 ## Judge the Kimi-K3.1-Pro expert shard
 
 Use a **separate serving image** for this task. The tested combination
@@ -284,7 +310,8 @@ uses 16 padded E8M0 scale columns. The inputs are synthetic.
 From the [ATOM checkout](https://github.com/carlushuang/ATOM-dev/tree/zhcai_atom_lowering_dev1230/atom/lowering/kda),
 export the three Python files used by the isolated trial. The default uses
 the measured GEMM1 wave hint. Add `--unhinted` for an initial solution
-without that hint. The exporter runs on the CPU. The judge needs an
+without that hint. Use `--reviewed` to replay the four edits chosen by
+the ATOM kernel agent in a separate run. The exporter runs on the CPU. The judge needs an
 allocated GPU and Docker. Keep the absolute paths and backend settings
 from the single-card example above.
 
@@ -499,6 +526,43 @@ PyTorch comparisons covered 1,048,576 rows. The minimum cosine similarity
 was 0.99999953 and maximum relative L2 error was 0.000968 or less.
 These are measurements of one fixed MoE pipeline with synthetic inputs.
 
+### Second full MoE design with masked GEMM2 stores
+
+In a new design run the agent started from the same synchronized code.
+All eight submissions passed both ATOM layouts. Submission seven won,
+passed independent review and achieved 1.133× and 1.136× in a fresh
+container on the original and normalized distributions. Its 15 edits
+change only `kimi_fp4_moe_16384_opt_simplify.py`. Masking applies to
+the internal GEMM2 output. Padded rows have no consumer in the final
+scatter. Compare the full BF16 output on all 16,384 tokens.
+
+On a separate MI355X, the native judge accepted the exported package at
+zero tolerance on both distributions. The geometric mean speedups over
+the synchronized baseline were 1.123× for graph replay and 1.145× for
+eager execution. The first XCD package measured 1.122× and 1.138× in
+separate judge runs.
+
+The three-way check used eight MI355X GPUs and two routing distributions
+per device. Each entry below is the median of 16 same-device ratios.
+Every implementation had 12 rounds of 21 HIP event samples after four
+warmups. The development probe and the published probe used independent
+seeds.
+
+| Seeds | Mode | Over synchronized | Over `--xcd` | Faster than `--xcd` |
+| --- | --- | ---: | ---: | ---: |
+| 238341–238356 | Graph | 1.138× | 1.0074× | 16/16 |
+| 238341–238356 | Eager | 1.152× | 1.0073× | 16/16 |
+| 327631–327646 | Graph | 1.140× | 1.0084× | 16/16 |
+| 327631–327646 | Eager | 1.150× | 1.0088× | 15/16 |
+
+Across both runs the 128 PyTorch comparisons checked 2,097,152 token
+rows. The minimum cosine similarity was 0.99999976 or higher, and maximum
+relative L2 error was below 0.000684. All changed-input and restored
+graph outputs matched the synchronized baseline bitwise. In the one
+slower eager case the ratio over `--xcd` was 0.9993×. These incremental
+differences are small. Retest on your own workload before selecting a
+variant.
+
 ### Kimi-K3.1-Pro A16W4 routed shard
 
 One MI355X ran the native KDA judge and the ATOM adapter on a single
@@ -520,6 +584,25 @@ and 16384 tokens, then 1.063× and 1.046× in its fresh container.
 Its complete BF16 outputs were bitwise identical to the AITER reference.
 The same code was also exercised through the
 [checkpoint experiments](https://github.com/carlushuang/ATOM-dev/blob/zhcai_atom_lowering_dev1230/atom/lowering/kda/KIMI_K31.md).
+
+In a separate trial the agent edited the unhinted package and selected
+submission eight. The reviewed code grouped seven waves per token into
+a 448-thread workgroup, changed the first projection K tile to 256,
+set two waves per execution unit for both projections and enabled XCD
+swizzling for the second projection. On a fresh ATOM rerun the 8192
+and 16384 token ratios over AITER were 1.038× and 1.029×. After adding
+graph rebind checks for packed weights, scales and expert IDs, we ran
+both candidates again with the same native judge. Both passed at zero
+tolerance. The table shows geometric means over the two lengths.
+
+| Shard | Graph | Eager |
+| --- | ---: | ---: |
+| Default, GEMM1 wave hint 3 | 1.054× | 1.051× |
+| Agent design, `--reviewed` | 1.032× | 1.033× |
+
+The default version was faster in these tests. The reviewed variant is
+available for replication. The serving trials used the default projection
+parameters from the first row when selecting the projection optimization.
 
 ### Kimi-K3.1-Pro reduction
 
@@ -629,6 +712,17 @@ for graph and
 `7efe6e4b1ccdb816f67d33fa284a3dd94dcdf6704f2768ee1bb3c0078fc5a282`
 for eager.
 
+For `--xcd-skip-padding`, the implementation SHA-256 was
+`e621e8a95fd6d4b196aaf0b74056f8c2a3f25c1e56f7a401dbff5ca58ddc77ba`
+and the ATOM and native submission digest was
+`b85d2c23b5bb3216e850669baf9d0c4247d4b75281e3bde6e5f53ee631daae0f`.
+
+The two XCD candidates used native snapshots at `cbb9c35` with digest
+`b75ed05f9e31606734f2e149281143ec20b077178106d0708ac35973396351a6`
+for graph and
+`3e0a935035275d49c25c24b3953df9a7ef65793132dcb7fdf44c637da3189a5c`
+for eager in the second comparison.
+
 For `kimi_k31_moe` the submission digest was
 `0a81a365d944da6a5611649582660d48be47ce2353d9f4bb7981cdc1fecd503c`.
 The native KDA benchmark snapshots at `7ac0e59` were
@@ -637,6 +731,14 @@ for graph and
 `1bcd996341ef419be100ee4763e31183d5603e36eee0dad94b4e9ed27d66386e`
 for eager. The serving image ID was
 `sha256:aa02cf26f779e090113207a25da87dfa6c1092503b110fec32414f585533a1be`.
+
+The `--reviewed` shard submission digest was
+`ac5d37a0fbd44db15dd39ec253dd99eb88b8f0c3861b495487d2a85b4dba0548`.
+Both shard candidates used the following native snapshots at `cbb9c35`
+in the second comparison. The graph snapshot was
+`b359697c02d084fe01fc440c8dbe89690a6df919fdc8defd44450b732a224130`
+and the eager snapshot was
+`8071b3455255524118ce95f785f75156a95229d84a1d82ba638bf7e76bdb4f04`.
 
 Include the compiler and image, benchmark snapshot and submission hashes
 when sharing new measurements.
