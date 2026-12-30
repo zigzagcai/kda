@@ -390,6 +390,10 @@ def test_zty_export_binds_the_commit_and_skips_benchmark_scripts(tmp_path, monke
         sha, name = cmd[5].split(":")
         assert sha == script["REVISION"]
         calls.append(name)
+        if name == "kimi_fp4_moe_16384_opt_simplify.py":
+            return (
+                b"            dma_x_tile_to_lds(next_a_tile, lds_x_slots[next_a_slot])"
+            )
         if name == "kimi_fp4_moe_16384.py":
             return (
                 b"import aiter\nTOKEN=16384\nMODEL_DIM=7168\nINTER_DIM=512\n"
@@ -409,6 +413,10 @@ def test_zty_export_binds_the_commit_and_skips_benchmark_scripts(tmp_path, monke
     paths = extract_archive(archive, tmp_path / "extracted")
     helpers = (solution / "kimi_fp4_moe_16384.py").read_text()
     assert "import aiter" not in helpers and "_run_compiled" in helpers
+    gemm = (solution / "kimi_fp4_moe_16384_opt_simplify.py").read_text()
+    assert "gpu.barrier()\n            dma_x_tile_to_lds" in gemm
+    with pytest.raises(ValueError, match="staging sequence"):
+        script["_protect_lds"](b"unexpected version")
     assert "solution/kernels/layout_utils.py" in paths
     assert "solution/kernel.py" in paths
     with pytest.raises(FileExistsError):

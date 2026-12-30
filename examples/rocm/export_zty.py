@@ -45,6 +45,18 @@ def _helpers(data: bytes) -> bytes:
     return ("\n".join(parts) + "\n").encode()
 
 
+def _protect_lds(data: bytes) -> bytes:
+    """Keep all four waves' reads ahead of the next fill of the same A slot."""
+    before = b"            dma_x_tile_to_lds(next_a_tile, lds_x_slots[next_a_slot])"
+    if data.count(before) != 1:
+        raise ValueError("Unexpected zty GEMM1 staging sequence")
+    return data.replace(
+        before,
+        b"            # KDA modification: finish all waves' LDS reads before slot reuse.\n"
+        b"            gpu.barrier()\n" + before,
+    )
+
+
 def export(checkout: Path, solution: Path) -> None:
     # Never import the checkout or execute its GPU selection or benchmark scripts.
     blobs = {
@@ -55,6 +67,8 @@ def export(checkout: Path, solution: Path) -> None:
     }
     shared = "kimi_fp4_moe_16384.py"
     blobs[shared] = _helpers(blobs[shared])
+    moe = "kimi_fp4_moe_16384_opt_simplify.py"
+    blobs[moe] = _protect_lds(blobs[moe])
     solution.mkdir(parents=True)
     for name, data in blobs.items():
         path = solution / name

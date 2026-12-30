@@ -10,6 +10,7 @@ Use the independent judge for scored submissions.
 """
 
 import argparse
+import hashlib
 import json
 import statistics
 import sys
@@ -136,9 +137,14 @@ def probe(fn, seed, device, *, balanced=False):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=torch.cuda.current_stream(device)):
         replayed = fn(*args)
-    graph.replay()
-    if not torch.equal(output, replayed):
-        raise ValueError("eager output differs from graph replay")
+    replays = 32
+    for iteration in range(replays):
+        graph.replay()
+        if not torch.equal(output, replayed):
+            changed = torch.count_nonzero(output != replayed).item()
+            raise ValueError(
+                f"graph replay {iteration} differs from eager in {changed} elements"
+            )
     actual = replayed.float()
     delta = actual - expected
     # Block-scale changes near FP4 rounding boundaries can affect entire groups.
@@ -148,6 +154,7 @@ def probe(fn, seed, device, *, balanced=False):
     b_norm = expected.square().sum(dtype=torch.float64).sqrt()
     metrics = {
         "checked_rows": len(actual),
+        "checked_replays": replays,
         "balanced": balanced,
         "cosine": (dot / (a_norm * b_norm)).item(),
         "relative_l2": (delta.square().sum(dtype=torch.float64).sqrt() / b_norm).item(),
@@ -200,6 +207,10 @@ def main():
             device,
             balanced=args.balanced,
         )
+    implementation = Path(sys.modules["kimi_fp4_moe_16384_opt_simplify"].__file__)
+    result["implementation_sha256"] = hashlib.sha256(
+        implementation.read_bytes()
+    ).hexdigest()
     with args.out.open("x") as f:
         json.dump(result, f, allow_nan=False, indent=2)
     print(json.dumps(result, allow_nan=False))
