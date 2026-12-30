@@ -11,9 +11,10 @@
 
 **KDA uses coding agents to optimize GPU kernels for real workloads.**
 
-This branch adds [AMD Instinct MI355X on ROCm](docs/rocm.md), including
-a Triton example, HIP event timing, KFD device admission and local Docker
-and native execution. The upstream NVIDIA setup remains the default.
+This branch adds [AMD Instinct MI355X on ROCm](docs/rocm.md) with Triton,
+[FlyDSL and the zty_dev_moe Kimi MXFP4 tasks](docs/flydsl.md), HIP event
+timing, KFD device admission and local Docker and native execution.
+The upstream NVIDIA setup remains the default.
 
 Each task defines the operator, workloads, baseline and accuracy targets.
 Agents optimize kernels in parallel on shared GPUs. An isolated judge

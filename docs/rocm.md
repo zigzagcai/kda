@@ -1,6 +1,6 @@
 # AMD Instinct MI355X on ROCm
 
-KDA can run Triton tasks on MI355X (CDNA 4, `gfx950`) through the local
+KDA can run Triton and [FlyDSL](flydsl.md) tasks on MI355X (CDNA 4, `gfx950`) through the local
 Docker broker, a dedicated container or the native executor. The example
 below needs one allocated GPU. It is independent of model weights and an
 agent account. CUDA setups keep the NVIDIA GPU admission and CUPTI timer.
@@ -63,8 +63,11 @@ bash launcher/cellctl.sh start "$cell"
 bash launcher/cellctl.sh stop "$cell"
 ```
 
-The MI355X target selects Triton and the
-[gfx950 hardware skill](../skills/gfx950-hardware/SKILL.md). The worker
+The MI355X target defaults to Triton and the
+[gfx950 hardware skill](../skills/gfx950-hardware/SKILL.md). Use
+`--language flydsl` for a declared FlyDSL task with a matching worker.
+See [FlyDSL](flydsl.md) for the extra skill, compiler build and Kimi
+MXFP4 examples. The worker
 environment uses the image's packages with `uv run --no-sync`. Use a
 ROCm-compatible task and image. Custom task authors must port any CUDA-only
 baselines, prewarm steps, compiler flags, datasets or extensions themselves.

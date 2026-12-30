@@ -1,0 +1,235 @@
+# FlyDSL on AMD Instinct MI355X
+
+Use `--gpu mi355x --language flydsl` for tasks that declare FlyDSL.
+KDA stages the [gfx950](../skills/gfx950-hardware/SKILL.md) and
+[FlyDSL](../skills/flydsl/SKILL.md) skills, chooses the task's worker and
+agent images and uses the [ROCm judge](rocm.md). The controller needs no
+FlyDSL, PyTorch, NVML or CUPTI installation. Existing NVIDIA tasks retain
+their declared languages and dependencies.
+
+| Example | What the candidate does | Timed baseline |
+| --- | --- | --- |
+| [residual_pair](../examples/rocm/residual_pair) | Fuse two BF16 additions with intermediate rounding | PyTorch |
+| [kimi_mxfp4](../examples/rocm/kimi_mxfp4) | Decode packed E2M1 values, scatter by inverse index and reduce nine weighted routes | Independent Triton implementation |
+| [kimi_moe](../examples/rocm/kimi_moe) | Run routing sort, quantization, two projections, gated SiLU and scatter/reduce | Synchronized FlyDSL implementation exported directly from the pinned commit |
+
+The last two tasks target [zigzagcai/zty_FlyDSL on zty_dev_moe](https://github.com/zigzagcai/zty_FlyDSL/tree/c9e477e59005a72915c7d3b779761ee6c25bb489).
+Their shapes are fixed at 16,384 tokens, hidden size 7,168, intermediate
+size 512, 385 experts including one shared expert and nine routes. Both
+use synthetic inputs. Kimi-K3.1-Pro has different expert counts, routing
+and intermediate dimensions. These numbers describe the branch's kernels
+only. Use the actual checkpoint and its own operators to evaluate a model.
+
+## Build the pinned worker
+
+Use the same Python ABI and compatible glibc on the build host and worker.
+The commands below use Python 3.12, ROCm under `/opt/rocm`, Git, uv, Bash,
+the ROCm Clang toolchain, and a **new** build directory. The branch's
+LLVM script creates a sibling `llvm-project` checkout and switches it to
+`7f77ca0dbda4abbf9af06537b2c475f20ccd6007`. Reserve space for a full
+LLVM/MLIR build. Adjust `JOBS` for available RAM.
+
+Run from the KDA root.
+
+```bash
+set -euo pipefail
+export KDA="$PWD"
+export WORK="$(mktemp -d)"
+export ZTY="$WORK/zty_FlyDSL"
+export JOBS=8
+git clone --branch zty_dev_moe https://github.com/zigzagcai/zty_FlyDSL.git "$ZTY"
+git -C "$ZTY" checkout --detach c9e477e59005a72915c7d3b779761ee6c25bb489
+git -C "$ZTY" submodule update --init --recursive -- thirdparty/dlpack thirdparty/tvm-ffi
+
+(
+  uv venv --seed --python 3.12 "$WORK/build-env"
+  source "$WORK/build-env/bin/activate"
+  export ROCM_PATH=/opt/rocm ROCM_HOME=/opt/rocm HIP_PLATFORM=amd
+  export PATH="$ROCM_PATH/llvm/bin:$PATH"
+  export CC="$ROCM_PATH/llvm/bin/clang" CXX="$ROCM_PATH/llvm/bin/clang++"
+  export LLVM_PACKAGE_INSTALL=0 LLVM_TARGETS_TO_BUILD='X86;AMDGPU'
+  export MLIR_PATH="$WORK/llvm-project/build-flydsl"
+  python -m pip install 'nanobind>=2.11,<3' 'pybind11>=2.12' numpy \
+    'cmake>=3.30,<4' ninja packaging setuptools wheel build \
+    'apache-tvm-ffi>=0.1.2' cloudpickle typing_extensions patchelf
+  cd "$ZTY"
+  bash scripts/build_llvm.sh "-j$JOBS" --no-install
+  bash "$KDA/runtimes/build_zty_flydsl.sh" "$ZTY" "$WORK/wheel"
+)
+(cd "$WORK/wheel" && sha256sum -c SHA256SUMS)
+```
+
+If the pinned MLIR build already exists, set `MLIR_PATH` to its absolute
+build directory and skip the LLVM step. For an installed MLIR package
+without its CMake cache, verify the revision separately. The
+[wheel builder](../runtimes/build_zty_flydsl.sh) checks both source
+revisions when the LLVM source tree is available. It verifies the two
+required submodules, bundles the versioned LLVM 23 APFloat library
+required by the MLIR C runner, and records a checksum. The wheel version
+is `0.2.2+zty.c9e477e`. The unrelated AITER gitlink in the branch is not
+needed. Preserve the wheel and its checksum with your experiment.
+
+The [image layer](../runtimes/Dockerfile.flydsl) verifies the wheel,
+installs it into a dedicated directory and tests the import under
+`python -I`. Use a new image tag. Recent AITER versions may require a
+newer FlyDSL ABI. Keep the model-serving image intact. In particular the
+0.2.2 module `flydsl.expr.buffer_ops` is absent in FlyDSL 0.6.0.
+
+```bash
+export ROCM_IMAGE=rocm/atom-dev:nightly_202612281448
+docker build -f runtimes/Dockerfile.rocm --build-arg BASE_IMAGE="$ROCM_IMAGE" \
+  -t kda:rocm .
+docker build --network=none -f runtimes/Dockerfile.flydsl \
+  -t kda:rocm-flydsl "$WORK/wheel"
+```
+
+For a judge-only image based directly on an existing ROCm Python environment,
+the second command also accepts `--build-arg BASE_IMAGE="$ROCM_IMAGE"`
+and `--build-arg ROCM_VENV=/opt/venv`. In that case pass
+`--python /opt/venv/bin/python` to the judge. Agent containers use the
+`kda:rocm` base with uv and `/opt/kda/.venv`.
+
+## Run the judge
+
+Obtain a GPU allocation first. Follow the [ROCm admission rules](rocm.md)
+and replace the example UUID. Use the Docker daemon on the GPU host.
+Only trusted benchmark code belongs in the task directory. Every output
+path below must be new.
+
+```bash
+uv sync --locked --no-default-groups
+export KDA_GPU_BACKEND=rocm
+export ROCR_VISIBLE_DEVICES=GPU-0123456789abcdef
+export PY="$KDA/.venv/bin/python"
+export DEMO="$KDA/examples/rocm"
+"$PY" "$DEMO/judge.py" "$WORK/residual" --language flydsl
+"$PY" "$DEMO/judge.py" "$WORK/eager" --language flydsl --mode eager
+
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/scatter"
+"$PY" "$DEMO/judge.py" "$WORK/scatter-score" \
+  --task kimi_mxfp4 --solution "$WORK/scatter"
+
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/moe" --moe-task "$WORK/kimi_moe"
+"$PY" "$DEMO/judge.py" "$WORK/moe-score" --task kimi_moe \
+  --zty-checkout "$ZTY" --solution "$WORK/moe"
+```
+
+Each judge directory includes `report.json`, `ledger.csv`, per-workload
+records and the submitted archive. The full task generated in
+`$WORK/kimi_moe` can be staged for agent development. Edit only the
+solution copy in `$WORK/moe` and use a new output directory to rescore.
+The full judge independently reconstructs the baseline from Git, checks
+it against a separate PyTorch implementation once per routing distribution,
+and compares the isolated candidate with the baseline at zero tolerance.
+The initial candidate and baseline run the same code, so expect a ratio
+near 1. A failed correctness check exits nonzero.
+
+The [exporter](../examples/rocm/export_zty.py) reads a fixed list of Git
+blobs, including the original license. It extracts the five constants and
+the execution helper required from the sibling mixed AITER implementation.
+It does not import the checkout, run the branch's benchmark scripts, choose
+GPUs or clear caches. The exported GEMM1 adds a workgroup barrier before
+the next DMA into an A slot. On two MI355X GPUs the original code differed
+from eager results on 32 of 60 graph replays. Draining memory operations
+within a wave was insufficient. With the barrier, all 60 replays matched.
+The source checkout stays unchanged.
+
+## Check all rows and graph input changes
+
+Run the [integration probe](../examples/rocm/bench_zty_moe.py) only on a
+trusted export. It imports that implementation directly. It uses synthetic
+unshuffled weights for a separate PyTorch reference, checks every output row
+and 32 graph replays, then changes activations, expert IDs and route weights
+in place and replays the same graph. The independent reference allows
+cosine similarity ≥ 0.99999 and relative L2 error ≤ 0.003 because FP4
+rounding boundaries can change a whole block. Invalid or nonfinite results
+fail the check. HIP events time 21 replays separately.
+
+```bash
+render=$("$PY" -c 'from kda.harness import rocm; card, = rocm.visible_devices(); print(card.render)')
+mkdir "$WORK/probe"
+docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
+  --device /dev/kfd --device "$render" --user "$(id -u):$(id -g)" \
+  --group-add "$(stat -c %g "$render")" --group-add "$(stat -c %g /dev/kfd)" \
+  -e ROCR_VISIBLE_DEVICES -e KDA_GPU_BACKEND -e HOME=/out -e PYTHONPATH=/kda/src \
+  -v "$KDA/src:/kda/src:ro" -v "$DEMO:/demo:ro" \
+  -v "$WORK/moe:/solution:ro" -v "$WORK/probe:/out" \
+  --entrypoint /opt/kda/.venv/bin/python kda:rocm-flydsl \
+  /demo/bench_zty_moe.py /solution --seed 91002 --balanced --out /out/check.json
+```
+
+## Stage a development cell
+
+Use a [configured agent account](getting-started.md) and the standard host
+environment. The launcher selects `kda:rocm-flydsl` and
+`kda:rocm-flydsl-agent` from the task. The broker and dedicated backends
+support local MI355X workers. For a custom task, declare `flydsl` in
+`languages`, set `[runtime].flydsl` and optionally override
+`[runtime.agent_images].flydsl`. Port CUDA-only baselines before adding
+a language to a task.
+
+```bash
+uv sync --locked --python 3.13 --no-group cuda
+docker build -f runtimes/Dockerfile --build-arg BASE_IMAGE="$ROCM_IMAGE" \
+  --build-arg GPU_TOOLCHAIN=kda:rocm-flydsl -t kda:rocm-flydsl-agent .
+run=$(mktemp -d "$WORK/cells.XXXXXX")
+.venv/bin/python launcher/stage_cells.py "$run" s1 "$WORK/kimi_moe" \
+  --gpu mi355x --language flydsl --hours 1
+cell=$(realpath "$run"/*/*/*/s1)
+bash launcher/cellctl.sh start "$cell"
+# After the experiment
+bash launcher/cellctl.sh stop "$cell"
+```
+
+The staged baseline is a bundle. Preserve helper modules and license
+when adapting it. KDA keeps FlyDSL build caches out of submissions and
+assigns the isolated candidate private cache and dump directories.
+For a smoke test before starting an agent, open a fresh development
+container with the staged workspace mounted at `/workspace`, the boot
+files staged in `/workspace/.boot` and one assigned GPU. Run these commands
+as the agent user from `/workspace/repo` with an empty solution directory.
+
+```bash
+bash /workspace/.boot/agent-entry.sh --check-runtime
+uv run --no-sync python -c 'import flydsl, torch; print(flydsl.__file__, torch.version.hip); assert torch.cuda.device_count() == 1'
+mkdir -p solution
+cp -R dataset/task/baseline/. solution/
+bash scripts/bench_kernel.sh solution/kernel.py --fast
+```
+
+## Measured examples
+
+Single MI355X, PyTorch HIP 7.18.26481, driver 6.16.13 and the pinned
+0.2.2 compiler. These measurements used the judge-only image variant
+above. Each row uses three warmups and three trials, with 20 iterations
+for the residual and ten for both MoE tasks. Times are in microseconds.
+
+| Graph workload | Baseline | Candidate | Ratio |
+| --- | ---: | ---: | ---: |
+| BF16 residual, 16 × 7168 | 9.990 | 8.640 | 1.156× |
+| BF16 residual, 4096 × 7168 | 77.711 | 68.741 | 1.130× |
+| Scatter, no padding | 482.856 | 141.081 | 3.423× |
+| Scatter, 48,895 padding rows | 486.226 | 143.682 | 3.384× |
+| Full MoE, routed | 1907.623 | 1911.964 | 0.998× |
+| Full MoE, normalized | 1904.904 | 1911.424 | 0.997× |
+
+The scatter geometric mean was 3.403×. Both residual shapes also passed
+eager evaluation. Omitting an addition and returning zeros for the full
+MoE were both rejected. Across 16 synthetic seeds on eight MI355X cards
+(100–107 and 91001–91008), 512 of 512 full-MoE replays matched eager.
+The second group also passed eight changed-input replays. Its median of
+per-card medians was 1.882 ms, ranging from 1.870 to 1.921 ms. Across
+all 24 PyTorch comparisons the lowest cosine similarity was 0.99999964,
+the highest relative L2 error was 0.00084832 and the largest absolute
+difference was 1.0078125. The PyTorch result was not bitwise identical.
+
+We also staged the full task with both Docker and dedicated backends.
+The non-root agent image passed both development workloads on one GPU.
+In the standard uv worker the full task scored 1.004× against the same
+implementation, the judge rejected the all-zero candidate, scatter
+scored 3.398× and the residual scored 1.133×.
+
+The exported full implementation SHA-256 was
+`d51ab3a5a771a54c4bd72ec7965b142e7c0bcfc007587341df3378eb76dc7c75`.
+Include the compiler and image, benchmark snapshot and submission hashes
+when sharing new measurements.
