@@ -390,6 +390,11 @@ def test_zty_export_binds_the_commit_and_skips_benchmark_scripts(tmp_path, monke
         sha, name = cmd[5].split(":")
         assert sha == script["REVISION"]
         calls.append(name)
+        if name == "kimi_fp4_moe_16384.py":
+            return (
+                b"import aiter\nTOKEN=16384\nMODEL_DIM=7168\nINTER_DIM=512\n"
+                b"EXPERTS=385\nTOPK=9\ndef _run_compiled(fn,args): fn(*args)\n"
+            )
         return f"# {name}\n".encode()
 
     monkeypatch.setattr(subprocess, "check_output", read)
@@ -402,6 +407,8 @@ def test_zty_export_binds_the_commit_and_skips_benchmark_scripts(tmp_path, monke
     archive = tmp_path / "solution.tar.gz"
     pack_submission(solution, archive)
     paths = extract_archive(archive, tmp_path / "extracted")
+    helpers = (solution / "kimi_fp4_moe_16384.py").read_text()
+    assert "import aiter" not in helpers and "_run_compiled" in helpers
     assert "solution/kernels/layout_utils.py" in paths
     assert "solution/kernel.py" in paths
     with pytest.raises(FileExistsError):

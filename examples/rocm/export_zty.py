@@ -4,6 +4,7 @@
 """Export an integration sample from a pinned local zty_dev_moe Git tree."""
 
 import argparse
+import ast
 import subprocess
 from pathlib import Path
 
@@ -20,6 +21,30 @@ SOURCES = (
 )
 
 
+def _helpers(data: bytes) -> bytes:
+    """Extract only dependencies of the all-FlyDSL module, without importing AITER.
+
+    Its sibling also defines an unrelated mixed AITER/FlyDSL path. Recent AITER
+    builds require a different FlyDSL ABI and reject this pinned compiler.
+    """
+    text = data.decode()
+    names = {"TOKEN", "MODEL_DIM", "INTER_DIM", "EXPERTS", "TOPK", "_run_compiled"}
+    parts = [f"# Extracted from zigzagcai/zty_FlyDSL@{REVISION}, kimi_fp4_moe_16384.py"]
+    for stmt in ast.parse(text).body:
+        if isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Name):
+            name = stmt.targets[0].id
+        elif isinstance(stmt, ast.FunctionDef):
+            name = stmt.name
+        else:
+            continue
+        if name in names:
+            parts.append(ast.get_source_segment(text, stmt))
+            names.remove(name)
+    if names:
+        raise ValueError(f"Missing zty helpers: {sorted(names)}")
+    return ("\n".join(parts) + "\n").encode()
+
+
 def export(checkout: Path, solution: Path) -> None:
     # Never import the checkout or execute its GPU selection or benchmark scripts.
     blobs = {
@@ -28,6 +53,8 @@ def export(checkout: Path, solution: Path) -> None:
         )
         for name in SOURCES
     }
+    shared = "kimi_fp4_moe_16384.py"
+    blobs[shared] = _helpers(blobs[shared])
     solution.mkdir(parents=True)
     for name, data in blobs.items():
         path = solution / name

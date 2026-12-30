@@ -26,7 +26,7 @@ def residual_pair(x: fx.Tensor, ffn: fx.Tensor, shared: fx.Tensor, out: fx.Tenso
 
 
 @flyc.jit
-def launch(
+def launch_residual(
     x: fx.Tensor,
     ffn: fx.Tensor,
     shared: fx.Tensor,
@@ -42,7 +42,7 @@ def launch(
 def run(x, ffn, shared):
     out = torch.empty_like(x)
     if x.numel():
-        launch(
+        launch_residual(
             x.view(-1),
             ffn.view(-1),
             shared.view(-1),
