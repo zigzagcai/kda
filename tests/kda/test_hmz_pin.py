@@ -22,7 +22,8 @@ def test_images_share_a_pinned_runtime():
     assert f"hmz[kimi,tui]=={revision}" in project["dependency-groups"]["host"]
     runtimes = ROOT / "runtimes"
     dockerfile = (runtimes / "Dockerfile").read_text()
-    assert "COPY launcher/humanize.rev /opt/humanize/revision" in dockerfile
+    assert "COPY --chmod=0644 launcher/humanize.rev /opt/humanize/revision" in dockerfile
+    assert "COPY --chmod=0644 launcher/launch.py " in dockerfile
     assert "uv sync --locked --only-group host" in dockerfile
     assert "COPY --from=humanize /opt/humanize /opt/humanize" in dockerfile
     for name in ("tirx", "tilelang", "sglang"):

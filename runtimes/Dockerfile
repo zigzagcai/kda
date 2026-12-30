@@ -13,11 +13,13 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/humanize/python UV_PROJECT_ENVIRONMENT=/opt/human
 RUN uv python install --no-bin 3.13.13
 WORKDIR /build
 COPY pyproject.toml uv.lock ./
-COPY launcher/humanize.rev /opt/humanize/revision
+# Non-root cells must be able to check both files, even for builds from
+# checkouts created with a restrictive host umask.
+COPY --chmod=0644 launcher/humanize.rev /opt/humanize/revision
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --only-group host --python 3.13.13 \
     && /opt/humanize/venv/bin/python -c 'from importlib.metadata import version; from pathlib import Path; assert version("hmz") == Path("/opt/humanize/revision").read_text().strip()'
-COPY launcher/launch.py /opt/humanize/venv/lib/python3.13/site-packages/kda_fence.py
+COPY --chmod=0644 launcher/launch.py /opt/humanize/venv/lib/python3.13/site-packages/kda_fence.py
 RUN echo 'import kda_fence' > /opt/humanize/venv/lib/python3.13/site-packages/kda_fence.pth \
     && /opt/humanize/venv/bin/python -P -c 'from hmz.runtime.flowing import harnessing; assert harnessing.fenced.tightened'
 
