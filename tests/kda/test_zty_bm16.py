@@ -147,3 +147,26 @@ def test_ordered_oracle_respects_slots_and_rounding():
         ((first, first), (second, second)),
     )
     assert torch.equal(expected, x)
+
+
+def test_probe_isolates_routes_and_restores_weights(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.syspath_prepend(str(ROOT))
+    probe = runpy.run_path(str(ROOT / "bench_zty_bm16.py"))
+    weights = torch.tensor([[512.0, 1.0, -512.0], [0.0, 2.0, -1.0]])
+    original = weights.clone()
+    out = torch.empty((2, 1), dtype=torch.bfloat16)
+    calls = []
+
+    def replay():
+        calls.append(weights.clone())
+        out.copy_(weights.sum(1, keepdim=True))
+
+    graph = SimpleNamespace(replay=replay)
+    result = probe["_slot_sum"](graph, out, weights)
+    assert torch.equal(result, torch.ones_like(out))
+    assert torch.equal(weights, original)
+    assert torch.equal(torch.stack(calls).sum(0), original)
+    for i, w in enumerate(calls):
+        assert torch.equal(w[:, i], original[:, i])
+        assert w.count_nonzero() == original[:, i].count_nonzero()
