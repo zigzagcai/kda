@@ -417,6 +417,10 @@ def test_zty_export_binds_the_commit_and_skips_benchmark_scripts(tmp_path, monke
     assert "gpu.barrier()\n            dma_x_tile_to_lds" in gemm
     with pytest.raises(ValueError, match="staging sequence"):
         script["_protect_lds"](b"unexpected version")
+    with pytest.raises(ValueError, match="staging sequence"):
+        script["_protect_lds"](gemm.encode() * 2)
+    with pytest.raises(ValueError, match="Missing zty helpers"):
+        script["_helpers"](b"TOKEN=16384")
     assert "solution/kernels/layout_utils.py" in paths
     assert "solution/kernel.py" in paths
     with pytest.raises(FileExistsError):

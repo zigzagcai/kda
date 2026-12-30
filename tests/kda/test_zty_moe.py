@@ -1,0 +1,67 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Check the full-MoE probe's independent reference without ROCm or FlyDSL."""
+
+import runpy
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+probe = runpy.run_path(
+    str(Path(__file__).resolve().parents[2] / "examples/rocm/bench_zty_moe.py")
+)
+
+
+def test_mxfp4_nibble_order_scales_and_ties():
+    packed = torch.tensor([0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE] * 4)
+    decoded = probe["decode"](packed.byte(), torch.tensor([127, 128]))
+    positive = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+    block = torch.cat([positive, -positive] * 2)
+    assert torch.equal(decoded, torch.cat((block, block * 2)))
+
+    x = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0] * 4)
+    expected = torch.tensor([0, 1, 1, 2, 2, 4, 4, 6] * 4)
+    values = torch.stack((x, -x * 2, torch.zeros_like(x)))
+    assert torch.equal(
+        probe["requantize"](values),
+        torch.stack((expected, -expected * 2, torch.zeros_like(expected))),
+    )
+
+
+@pytest.mark.parametrize("gate_up", [False, True])
+def test_preshuffle_tiles_and_paired_scales(gate_up):
+    # Integer labels distinguish every element in two experts.
+    q = torch.arange(2 * 128 * 128).view(2, 128, 128)
+    s = torch.arange(2 * 128 * 8).view(2, 128, 8)
+    w, scales = probe["preshuffle"](q, s, gate_up=gate_up)
+    assert torch.equal(w.flatten().sort().values, q.flatten())
+    assert torch.equal(scales.flatten().sort().values, s.flatten())
+    assert torch.equal(w[1].flatten()[:256].view(16, 16), q[1, :16, :16])
+    # Each pair corresponds to gate/up rows or to the two consecutive
+    # 16-row blocks of the down projection.
+    second = 64 if gate_up else 16
+    assert torch.equal(w[1].flatten()[2048:2064], q[1, second, :16])
+    assert torch.equal(
+        scales[1].flatten()[:4], s[1, [0, second, 0, second], [0, 0, 4, 4]]
+    )
+
+
+def test_reference_routes_and_empty_expert():
+    # Identity projections give round_fp4(silu(1) * 1) = 0.75.
+    diag = 2 * torch.eye(32, dtype=torch.uint8)
+    one = diag[:, ::2] | (diag[:, 1::2] << 4)
+    first = (one.repeat(3, 2, 1), torch.full((3, 64, 1), 127, dtype=torch.uint8))
+    second = (one.repeat(3, 1, 1), torch.full((3, 32, 1), 127, dtype=torch.uint8))
+    second[1][2] += 1
+    x = torch.ones((2, 32), dtype=torch.bfloat16)
+    actual = probe["reference"](
+        x,
+        torch.tensor([[2, 0], [0, 2]]),
+        torch.tensor([[1.0, 0.25], [0.5, 1.0]]),
+        first,
+        second,
+    )
+    expected = torch.tensor([[1.6875], [1.875]], dtype=torch.bfloat16).expand_as(x)
+    assert actual.dtype == expected.dtype and torch.equal(actual, expected)
