@@ -22,6 +22,8 @@ The last five tasks target [zigzagcai/zty_FlyDSL on zty_dev_moe](https://github.
 The unmasked sort has [fixed and runtime-length implementations](zty-moe-sort.md#runtime-token-counts)
 that run unchanged under both the branch compiler and serving FlyDSL 0.6.0.
 The runtime version handles 1 to 16384 tokens, including partial 32-token groups.
+For the Kimi 16-way path, compare the [reviewed scatter stage](zty-moe-sort.md#reviewed-scatter-stage)
+against that same runtime implementation with both uniform and biased routes.
 The dense GEMM includes the branch's 8192³ and 16384³ shapes.
 Start from `--fp4-gemm static`. The [reviewed persistent schedule](zty-fp4-gemm.md#reviewed-persistent-schedule)
 is an optional replay of a kernel agent experiment.

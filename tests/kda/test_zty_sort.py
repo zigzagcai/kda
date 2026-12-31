@@ -283,6 +283,52 @@ def test_bitmask_sort_preserves_upstream_notice_and_host_checks():
         EXPORT["_bitmask_sort"](original, host + host)
 
 
+def test_dynamic_scatter_replay_changes_only_the_selected_stage(tmp_path, monkeypatch):
+    module = EXPORT["SORT_MODULE"]
+    export = EXPORT["export_sort"]
+    pinned = {module: _pinned_scan(), "LICENSE": b"license", "kernels/__init__.py": b""}
+    monkeypatch.setitem(export.__globals__, "_pinned", lambda *args: pinned.copy())
+    base, candidate = tmp_path / "base", tmp_path / "candidate"
+    export(tmp_path, base, "dynamic")
+    # The local stub keeps only the signature of the upstream DPP helper.
+    # It must still replay every edit and reject the changed device digest.
+    with pytest.raises(ValueError, match="module digest"):
+        export(tmp_path, candidate, "dynamic-scatter")
+    assert not candidate.exists()
+    before = (base / module).read_text()
+    after = before
+    for edit in json.loads((ROOT / "zty_dynamic_scatter_edits.json").read_bytes()):
+        assert edit["path"] == module and after.count(edit["old"]) == 1
+        after = after.replace(edit["old"], edit["new"])
+    assert after != before
+    assert (
+        before.split("    def scatter_masks")[0]
+        == after.split("    def scatter_masks")[0]
+    )
+    assert before.rsplit("    @flyc.jit", 1)[1] == after.rsplit("    @flyc.jit", 1)[1]
+    monkeypatch.setitem(
+        EXPORT["SCATTER_SHA256"], module, hashlib.sha256(after.encode()).hexdigest()
+    )
+    export(tmp_path, candidate, "dynamic-scatter")
+    assert (candidate / module).read_text() == after
+    assert (candidate / "kernel.py").read_bytes() == (base / "kernel.py").read_bytes()
+    compile(after, module, "exec")
+
+
+@pytest.mark.parametrize(("experts", "k"), [(385, 9), (896, 16)])
+def test_dynamic_scatter_fields_are_disjoint(experts, k):
+    # One workgroup handles 32 tokens. No low-bit carry may change an
+    # expert's global padded offset. Both fields fit signed int32.
+    assert k * 32 < 1 << 10
+    assert ((16384 * k + 32 * experts) << 10) + k * 32 < 1 << 31
+    for token in (0, 31, 32, 8192, 16383):
+        for slot in range(k):
+            for expert in (0, 1, experts - 1):
+                code = (slot << 24) | (expert << 14) | token
+                assert code >> 14 & 1023 == expert
+                assert code & -16760833 == (slot << 24) | token
+
+
 def test_replay_multifile_sort_edits_and_reject_partial_or_ambiguous_changes(
     tmp_path, monkeypatch
 ):
@@ -311,7 +357,9 @@ def test_replay_multifile_sort_edits_and_reject_partial_or_ambiguous_changes(
             edited(package, path.name, expected)
 
 
-@pytest.mark.parametrize("mode", ["parallel", "reviewed", "bitmask", "dynamic"])
+@pytest.mark.parametrize(
+    "mode", ["parallel", "reviewed", "bitmask", "dynamic", "dynamic-scatter"]
+)
 def test_bench_resolves_the_intended_sorter(mode, tmp_path, monkeypatch):
     pytest.importorskip("torch")
     monkeypatch.syspath_prepend(str(ROOT))
@@ -343,6 +391,19 @@ def test_bench_resolves_the_intended_sorter(mode, tmp_path, monkeypatch):
         assert modules[mode].run() == mode
         with pytest.raises(ValueError, match="fresh Python process"):
             probe["load"](serial, other, mode)
+    if mode == "dynamic-scatter":
+        with patch.dict(sys.modules):
+            for key in list(sys.modules):
+                if key == "kernels" or key.startswith("kernels."):
+                    del sys.modules[key]
+            dynamic = tmp_path / "dynamic"
+            serial.rename(dynamic)
+            with pytest.raises(ValueError, match="dynamic baseline"):
+                probe["load"](None, other, "dynamic", dynamic_base=dynamic)
+            modules = probe["load"](None, other, mode, dynamic_base=dynamic)
+            assert checks[-1] == (dynamic, probe["DYNAMIC"])
+            assert modules["dynamic"].run() == "serial"
+            assert modules[mode].run() == mode
 
 
 def test_bench_checks_signed_zero_and_unused_capacity(monkeypatch):
@@ -365,6 +426,11 @@ def test_bench_checks_signed_zero_and_unused_capacity(monkeypatch):
     ref = probe["cases"].oracle(ids[:-1], weights[:-1])
     n = ref[3][0].item()
     trimmed = probe["valid_prefix"](ref, len(ref[2]) * 32)
-    probe["check"]("dynamic", trimmed, ref, "partial tile", n)
-    with pytest.raises(ValueError, match="output 0"):
-        probe["check"]("dynamic", ref, ref, "excess rows", n)
+    for mode in probe["DYNAMIC_MODES"]:
+        probe["check"](mode, trimmed, ref, "partial tile", n)
+        with pytest.raises(ValueError, match="output 0"):
+            probe["check"](mode, ref, ref, "excess rows", n)
+    ids, weights = probe["stress"]((64, 16), 138, "cpu", "biased")
+    assert torch.all((0 <= ids) & (ids < 896))
+    assert torch.all(ids.sort(dim=1).values.diff(dim=1) > 0)
+    torch.testing.assert_close(weights.sum(dim=1), torch.ones(64))

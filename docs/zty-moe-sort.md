@@ -38,6 +38,8 @@ duplicate picks, a padded token batch or an accumulation buffer.
 * `dynamic` passes the live token count to both kernels that read the
   routes. It accepts [partial groups](#runtime-token-counts) as well as
   the four fixed judge shapes.
+* `dynamic-scatter` replays the [reviewed scatter stage](#reviewed-scatter-stage)
+  on top of `dynamic`. The two exports use the same host code.
 
 ## Run the native judge
 
@@ -207,3 +209,64 @@ The serving baseline is faster at small sizes and exactly 2048 tokens.
 For 16 picks the first run measured AITER at 28.58 µs for 2047 tokens
 and 16.36 µs for 2048. The corresponding dynamic times were 16.76 and
 16.72 µs. Measure adjacent lengths before choosing a dispatch policy.
+
+## Reviewed scatter stage
+
+The ATOM kernel agent selected `zty_dyn_mask_scatter_e896_g512.kd`
+from a Kimi-K3.1-Pro TP8 profile. Its sixth submission changed only
+`scatter_masks` inside the three-launch factory. The [five replacements](../examples/rocm/zty_dynamic_scatter_edits.json)
+reconstruct that device source byte for byte. The export digest is
+`303d5df2e0c40d619408200f67b873acebc699e7486bc5b80975d65c2bb01e1a`.
+
+Each workgroup rebuilds its membership masks in LDS, packs the padded
+expert offsets and local counts into one scan, then stages the picks in
+expert order before writing them out. The low ten bits hold up to
+32 × 16 picks. The temporary code uses 14 bits for the token and ten for
+the expert. The scatter clears the expert bits before writing a slot.
+These bounds depend on the existing token and expert limits. Do not
+relax them without changing the packing.
+
+```bash
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$SORT/dynamic-scatter" \
+  --moe-sort dynamic-scatter
+```
+
+To isolate this change, use the [one-device probe](#replay-against-a-separate-oracle)
+with `variant=dynamic-scatter`. Keep the same image and worker selection,
+mount `"$SORT/dynamic:/base:ro"` in place of the serial mount and set
+`args=(--dynamic-base /base --sweep --timing-pattern biased)`. For a second
+distribution use `uniform`. Use new output and cache directories each time.
+Both compilers support this comparison. The probe verifies both digests,
+loads the two factories separately and checks that their compiled keys
+differ. Each timing includes all three launches. The biased case takes
+the top K of independent unit Gaussian scores plus a Gaussian bias per
+expert with standard deviation 1.5 and applies softmax to the selected
+scores.
+
+Two completed eight-card runs used seed bases 6981317 and 8061310.
+For index `i`, use `j = i % 4` in the first run and `j = (i + 3) % 4`
+in the second. Values 0 and 1 use 0.6.0, 2 and 3 use the branch
+compiler. Even values use uniform routes. Each arm passed 52,224 graph
+checks across the 34 shapes, six input sets, 16 replays and 16 device
+runs. An earlier attempt at the second run returned a negative HIP
+event interval. The timer rejected it and we repeated the entire run.
+
+These are **synthetic** sort speedups over `dynamic`. Each cell gives
+the graph and eager ratios. The first column of results uses the median
+of four device ratios at 16,384 tokens. The second takes the geometric
+mean of the per-length medians over all 11 tested lengths above 2048.
+
+| Compiler | Picks | Distribution | 16384 | 2049–16384 |
+| --- | ---: | --- | ---: | ---: |
+| zty | 16 | biased | 1.064 / 1.076 | 1.026 / 1.030 |
+| zty | 16 | uniform | 1.027 / 1.015 | 1.021 / 1.023 |
+| 0.6.0 | 16 | biased | 1.054 / 1.062 | 1.021 / 1.024 |
+| 0.6.0 | 16 | uniform | 1.021 / 1.022 | 1.018 / 1.024 |
+| zty | 9 | biased | 0.994 / 0.992 | 0.987 / 0.983 |
+| zty | 9 | uniform | 1.013 / 1.023 | 0.998 / 1.002 |
+| 0.6.0 | 9 | biased | 0.994 / 0.993 | 0.989 / 0.987 |
+| 0.6.0 | 9 | uniform | 1.016 / 1.022 | 1.005 / 1.007 |
+
+For nine biased picks, the original `dynamic` graph was faster at all
+11 lengths on both compilers. Keep the scatter change opt-in. The
+launcher result alone cannot predict model latency.

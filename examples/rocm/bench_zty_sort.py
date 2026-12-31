@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compare a trusted sort export with the serial zty path or serving AITER."""
+"""Compare a trusted sort export with the serial or dynamic zty path or AITER."""
 
 import argparse
 import json
@@ -22,10 +22,12 @@ PARALLEL = "cb58e7f7a05f43c830eea8c6083fc99d43e2636941e716c7bf31949fce13a506"
 REVIEWED = "c91c5c395eae52408932538b13f9f21c69560cc2e16171e411473eb217082017"
 BITMASK = "cdf40dad5523ef4c6e246a64ef6cabf870003e7d920ade1b0d073fadbff23004"
 DYNAMIC = "a1479404b8fe0a3eccccf9dfc4ab7c837041563a43b6c3a89c163d053402b7d2"
+DYNAMIC_MODES = ("dynamic", "dynamic-scatter")
 DIGESTS = {
     "parallel": PARALLEL,
     "bitmask": BITMASK,
     "dynamic": DYNAMIC,
+    "dynamic-scatter": "303d5df2e0c40d619408200f67b873acebc699e7486bc5b80975d65c2bb01e1a",
     "reviewed": REVIEWED,
 }
 LENGTHS = (
@@ -66,26 +68,33 @@ def aiter_sort(ids, weights):
     )[:4]
 
 
-def load(serial, alternate, mode):
+def load(serial, alternate, mode, *, dynamic_base=None):
+    if dynamic_base is not None and (serial is not None or mode != "dynamic-scatter"):
+        raise ValueError("compare the dynamic baseline with dynamic-scatter")
     _verify(alternate, DIGESTS[mode])
     if serial is not None:
         _verify(serial, SERIAL)
-    elif mode not in ("bitmask", "dynamic"):
+    elif dynamic_base is not None:
+        _verify(dynamic_base, DYNAMIC)
+    elif mode not in ("bitmask", *DYNAMIC_MODES):
         raise ValueError("the AITER comparison uses a portable bitmask export")
     if any(n == "kernels" or n.startswith("kernels.") for n in sys.modules):
         raise ValueError("start with a fresh Python process")
-    sys.path.insert(0, str(serial or alternate))
+    baseline = serial or dynamic_base
+    sys.path.insert(0, str(baseline or alternate))
     try:
         modules = {}
-        if serial is not None:
-            modules["serial"] = _module("sort_serial", serial / "kernel.py")
+        if baseline is not None:
+            name = "serial" if serial else "dynamic"
+            modules[name] = _module("sort_" + name, baseline / "kernel.py")
         else:
             modules["aiter"] = SimpleNamespace(run=aiter_sort)
-        other = _module("sort_" + mode, alternate / "kernel.py")
-        if serial is not None:
+        label = "sort_" + mode.replace("-", "_")
+        other = _module(label, alternate / "kernel.py")
+        if baseline is not None:
             # Avoid silently reusing the baseline's absolute kernels import.
             device = _module(
-                "kernels.sort_" + mode, alternate / "kernels/moe_sorting_kernel.py"
+                "kernels." + label, alternate / "kernels/moe_sorting_kernel.py"
             )
             other._compile_moe_sorting_multiphase = (
                 device._compile_moe_sorting_multiphase
@@ -98,12 +107,17 @@ def load(serial, alternate, mode):
 
 def stress(shape, seed, dev, pattern):
     n, k = shape
-    if pattern == "skewed":
+    if pattern in ("skewed", "biased"):
         e = 896 if k == 16 else 385
         kwargs = {
             "device": dev,
             "generator": torch.Generator(device=dev).manual_seed(seed),
         }
+        if pattern == "biased":
+            # Same synthetic distribution used by the scatter campaign.
+            bias = torch.randn(e, **kwargs) * 1.5
+            top = (torch.randn(n, e, **kwargs) + bias).topk(k)
+            return top.indices.int(), top.values.softmax(dim=1)
         # One always-on expert plus a biased top-(K-1).
         scores = torch.randn(n, e - 1, **kwargs) + 2 * torch.randn(e - 1, **kwargs)
         ids = scores.topk(k - 1).indices.int()
@@ -125,7 +139,7 @@ def check(name, got, expected, label, rows):
     # All KDA exports additionally promise to initialize this entire tail.
     if name == "aiter":
         got, expected = valid_prefix(got, rows), valid_prefix(expected, rows)
-    elif name == "dynamic":
+    elif name in DYNAMIC_MODES:
         # The reference has up to 31 extra slots beyond the last full tile.
         expected = valid_prefix(expected, len(expected[2]) * 32)
     same(got, expected, name + " " + label)
@@ -143,27 +157,32 @@ def same(got, expected, label):
             raise ValueError(f"{label} differs at output {i}")
 
 
-def exercise(modules, shape, dev, index, seed, replays):
-    original = cases.inputs(shape, seed, dev)
+def exercise(modules, shape, dev, index, seed, replays, *, timing_pattern="uniform"):
+    original = stress(shape, seed, dev, timing_pattern)
     args = tuple(t.clone() for t in original)
     ref = cases.oracle(*original)
     graphs, keys = {}, {}
     n, k = shape
     for name, mod in modules.items():
         check(name, mod.run(*args), ref, "first launch", ref[3][0].item())
-        if "serial" in modules or (name == "dynamic" and "aiter" not in modules):
+        if "aiter" not in modules:
             factory = mod._compile_moe_sorting_multiphase
             options = {"tokens": n} if name in ("bitmask", "reviewed") else {}
-            if name == "dynamic":
+            if name in DYNAMIC_MODES:
                 options["tokens"] = max(2048, 1 << (n - 1).bit_length())
-            keys[name] = factory(
-                num_experts=896 if k == 16 else 385, topk=k, **options
-            ).manager_key
+            launcher = factory(num_experts=896 if k == 16 else 385, topk=k, **options)
+            # 0.6 keeps the artifact key on the JIT object. The pinned
+            # zty compiler instead computes a transitive manager key.
+            keys[name] = (
+                launcher.manager_key
+                if hasattr(launcher, "manager_key")
+                else launcher._last_compiled[0]
+            )
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=torch.cuda.current_stream(dev)):
             outputs = mod.run(*args)
         graphs[name] = graph, outputs
-    if "serial" in modules and (
+    if "aiter" not in modules and (
         not all(keys.values()) or len(set(keys.values())) != len(modules)
     ):
         raise ValueError("sorters did not use distinct compiled functions")
@@ -208,7 +227,7 @@ def exercise(modules, shape, dev, index, seed, replays):
     arms = {name: mod.run for name, mod in modules.items()}
     raw, med = {}, {}
     if len(arms) > 1:
-        arms["repeat"] = arms["serial" if "serial" in arms else "aiter"]
+        arms["repeat"] = next(iter(arms.values()))
         raw, med = _interleaved(arms, args, dev, index, seed % 2)
     same(args, original, "timed inputs")
     return {
@@ -228,6 +247,7 @@ def main():
     cli.add_argument("--mode", required=True, choices=tuple(DIGESTS))
     baseline = cli.add_mutually_exclusive_group(required=True)
     baseline.add_argument("--serial", type=Path)
+    baseline.add_argument("--dynamic-base", type=Path, help="pinned dynamic export")
     baseline.add_argument(
         "--aiter", action="store_true", help="use serving FlyDSL 0.6.0"
     )
@@ -236,6 +256,9 @@ def main():
     cli.add_argument("--seed-base", type=int, default=551749)
     cli.add_argument("--replays", type=int, default=32)
     cli.add_argument(
+        "--timing-pattern", choices=("uniform", "biased"), default="uniform"
+    )
+    cli.add_argument(
         "--sweep", action="store_true", help="exercise dynamic bucket boundaries"
     )
     opts = cli.parse_args()
@@ -243,20 +266,25 @@ def main():
         cli.error(
             "expected a new output, positive replay count and nonnegative 63-bit seed"
         )
-    if opts.aiter and opts.mode not in ("bitmask", "dynamic"):
-        cli.error("use --mode bitmask or dynamic for the AITER comparison")
-    if opts.sweep and opts.mode != "dynamic":
-        cli.error("use --mode dynamic with --sweep")
+    if opts.aiter and opts.mode not in ("bitmask", *DYNAMIC_MODES):
+        cli.error("use a portable bitmask export for the AITER comparison")
+    if opts.sweep and opts.mode not in DYNAMIC_MODES:
+        cli.error("use a dynamic mode with --sweep")
+    if opts.dynamic_base and opts.mode != "dynamic-scatter":
+        cli.error("use --mode dynamic-scatter with --dynamic-base")
     if not rocm.enabled(torch) or torch.cuda.device_count() != 1:
         cli.error("select one assigned MI355X by UUID")
     props = torch.cuda.get_device_properties(0)
     cards = rocm.visible_devices()
     pci = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}"
+    compilers = ("0.2.2+zty.c9e477e", "0.6.0")
+    if opts.serial or opts.aiter:
+        compilers = (compilers[int(opts.aiter)],)
     if (
         len(cards) != 1
         or cards[0].pci_bus.split(".")[0] != pci
         or not props.gcnArchName.startswith("gfx950")
-        or version("flydsl") != ("0.6.0" if opts.aiter else "0.2.2+zty.c9e477e")
+        or version("flydsl") not in compilers
     ):
         cli.error("expected the pinned worker and matching KFD and HIP devices")
     print("MI355X", cards[0].pci_bus, props.gcnArchName, flush=True)
@@ -264,6 +292,7 @@ def main():
         opts.serial.resolve() if opts.serial else None,
         opts.alternate.resolve(),
         opts.mode,
+        dynamic_base=opts.dynamic_base.resolve() if opts.dynamic_base else None,
     )
     dev = torch.device("cuda:0")
     rows = []
@@ -275,16 +304,29 @@ def main():
             seed = opts.seed_base + 8 * (len(shapes) * opts.index + i)
             selected = modules
             if "serial" in modules and shape not in cases.SHAPES:
-                selected = {"dynamic": modules["dynamic"]}
-            row = exercise(selected, shape, dev, opts.index, seed, opts.replays)
+                selected = {opts.mode: modules[opts.mode]}
+            row = exercise(
+                selected,
+                shape,
+                dev,
+                opts.index,
+                seed,
+                opts.replays,
+                timing_pattern=opts.timing_pattern,
+            )
             rows.append(row)
             print(shape, row["median_ms"], flush=True)
-        if opts.sweep and len(modules["dynamic"]._local.handles) != 8:
+        if opts.sweep and any(
+            len(module._local.handles) != 8
+            for name, module in modules.items()
+            if name in DYNAMIC_MODES
+        ):
             raise ValueError("expected four cached launches for each route count")
     torch.cuda.synchronize()
     report = {
-        "baseline": "aiter" if opts.aiter else "serial",
-        "baseline_digest": None if opts.aiter else SERIAL,
+        "baseline": next(iter(modules)),
+        "baseline_digest": None if opts.aiter else (SERIAL if opts.serial else DYNAMIC),
+        "timing_pattern": opts.timing_pattern,
         "mode": opts.mode,
         "candidate_digest": DIGESTS[opts.mode],
         "replays": opts.replays,
