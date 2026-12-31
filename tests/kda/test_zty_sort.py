@@ -314,12 +314,12 @@ def test_dynamic_replay_preserves_unselected_stages(mode, tmp_path, monkeypatch)
     assert (
         before.split("    def count_masks")[0] == after.split("    def count_masks")[0]
     )
-    if mode == "dynamic-scatter":
+    if mode.endswith("-scatter"):
         assert (
             before.split("    def scatter_masks")[0]
             == after.split("    def scatter_masks")[0]
         )
-    elif mode == "dynamic-counts":
+    elif mode.endswith("-counts"):
         assert (
             before.split("    def scatter_masks")[1]
             == after.split("    def scatter_masks")[1]
@@ -473,3 +473,81 @@ def test_bench_checks_signed_zero_and_unused_capacity(monkeypatch):
     assert torch.all((0 <= ids) & (ids < 896))
     assert torch.all(ids.sort(dim=1).values.diff(dim=1) > 0)
     torch.testing.assert_close(weights.sum(dim=1), torch.ones(64))
+
+
+def test_fleet_dynamic_dispatch_covers_each_token_group_and_expert():
+    # Count reads aligned quads in 896-column rows. The 385-column layout
+    # retains its scalar path. No packed 16-bit sum can carry at this limit.
+    quads = 896 // 4
+    starts = [4 * ((b % 8) * (quads // 8) + b // 8) for b in range(quads)]
+    assert sorted(starts) == list(range(0, 896, 4))
+    assert (16384 | (16384 << 16)) < 2**31
+    # Every possible ceiling of tokens / 32, including all bucket tails.
+    for count in range(1, 513):
+        groups = max(64, 1 << (count - 1).bit_length())
+        chunk = (count + 7) // 8
+        active, padding = [], []
+        for block in range(groups):
+            local, xcd = divmod(block, 8)
+            padding.append(xcd * (groups // 8) + local)
+            if local < chunk:
+                group = xcd * chunk + local
+                assert group < groups
+                if group < count:
+                    active.append(group)
+        assert sorted(active) == list(range(count))
+        assert sorted(padding) == list(range(groups))
+
+
+def test_candidate_replaces_only_pinned_dynamic_device(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    monkeypatch.syspath_prepend(str(ROOT))
+    probe = runpy.run_path(str(ROOT / "bench_zty_sort.py"))
+    mode = probe["CANDIDATE"]
+    load = probe["load"]
+    roots = [tmp_path / name for name in ("base", "proposal")]
+    hashes = []
+    for root in roots:
+        (root / "kernels").mkdir(parents=True)
+        (root / "LICENSE").write_text("license")
+        (root / "kernels/__init__.py").write_text("")
+        (root / "kernel.py").write_text(
+            "from kernels.moe_sorting_kernel import _compile_moe_sorting_multiphase\n"
+            "def run(): return _compile_moe_sorting_multiphase()\n"
+        )
+        (root / EXPORT["SORT_MODULE"]).write_text(
+            f"def _compile_moe_sorting_multiphase(): return {root.name!r}\n"
+        )
+        sha = hashlib.sha256()
+        for path in sorted(root.rglob("*.py")):
+            sha.update(
+                f"solution/{path.relative_to(root)}\0".encode()
+                + path.read_bytes()
+                + b"\0"
+            )
+        hashes.append(sha.hexdigest())
+    base, other = roots
+    digest = hashes[1]
+    monkeypatch.setitem(load.__globals__, "DYNAMIC", hashes[0])
+    with pytest.raises(ValueError, match="requires"):
+        load(None, other, mode, digest=digest)
+    for bad in (None, "invalid", hashes[0], "0" * 64):
+        with pytest.raises(ValueError, match="pin"):
+            load(None, other, mode, dynamic_base=base, digest=bad)
+    with pytest.raises(ValueError, match="override"):
+        load(None, other, "dynamic-combined", dynamic_base=base, digest=digest)
+    with patch.dict(sys.modules):
+        for key in list(sys.modules):
+            if key == "kernels" or key.startswith("kernels."):
+                del sys.modules[key]
+        mods = load(None, other, mode, dynamic_base=base, digest=digest)
+        assert mods["dynamic"].run() == "base"
+        assert mods[mode].run() == "proposal"
+    (other / "untracked").symlink_to(base)
+    with pytest.raises(ValueError, match="unsafe"):
+        load(None, other, mode, dynamic_base=base, digest=digest)
+    (other / "untracked").unlink()
+    (other / "LICENSE").write_text("changed")
+    with pytest.raises(ValueError, match="device change"):
+        load(None, other, mode, dynamic_base=base, digest=digest)

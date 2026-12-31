@@ -5,6 +5,7 @@
 
 import argparse
 import json
+import re
 import sys
 from importlib.metadata import version
 from pathlib import Path
@@ -26,8 +27,12 @@ REVIEWED_DYNAMIC = {
     "dynamic-scatter": "303d5df2e0c40d619408200f67b873acebc699e7486bc5b80975d65c2bb01e1a",
     "dynamic-counts": "a9b98d98336c80fd4978b01c9dd7c8e22db0ab058dbd45ed7b7d08750acc428c",
     "dynamic-combined": "aaa17cd82c366d992d73fee2e2a6b3c401a251ad11f3ca991943938783143bd0",
+    "dynamic-fleet-scatter": "f7b99c4f5b78a565f2a88dfd5caa2d83681535d58bd0637c9eb3bbe374adde5f",
+    "dynamic-fleet-counts": "091625e4b15209e7e43ffba5fcc1e62c2d538eaee8efe47ca5c9672ebfe460dc",
+    "dynamic-fleet": "543d3f29934dd8d09c1bc379afeac7d6c7fe710a93c8a0b5dbc41ef75b615ba9",
 }
-DYNAMIC_MODES = ("dynamic", *REVIEWED_DYNAMIC)
+CANDIDATE = "dynamic-candidate"
+DYNAMIC_MODES = ("dynamic", *REVIEWED_DYNAMIC, CANDIDATE)
 DIGESTS = {
     "parallel": PARALLEL,
     "bitmask": BITMASK,
@@ -73,12 +78,45 @@ def aiter_sort(ids, weights):
     )[:4]
 
 
-def load(serial, alternate, mode, *, dynamic_base=None):
+def candidate_digest(mode, digest):
+    if mode == CANDIDATE:
+        if not digest or not re.fullmatch("[a-f0-9]{64}", digest) or digest == DYNAMIC:
+            raise ValueError("pin a distinct candidate bundle SHA-256")
+        return digest
+    if digest is not None:
+        raise ValueError("cannot override a built-in sort digest")
+    return DIGESTS[mode]
+
+
+def _check_device_edit(base, candidate):
+    """Keep the dynamic host, license and package layout immutable."""
+    device = "kernels/moe_sorting_kernel.py"
+    expected = {"LICENSE", "kernel.py", "kernels/__init__.py", device}
+    for root in (base, candidate):
+        files = set()
+        for path in root.rglob("*"):
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise ValueError("unsafe sort input")
+            if path.is_file():
+                files.add(path.relative_to(root).as_posix())
+        if files != expected:
+            raise ValueError("unexpected dynamic package layout")
+    for filename in expected:
+        same = (base / filename).read_bytes() == (candidate / filename).read_bytes()
+        if same == (filename == device):
+            raise ValueError("only a device change is allowed")
+
+
+def load(serial, alternate, mode, *, dynamic_base=None, digest=None):
+    if mode == CANDIDATE and dynamic_base is None:
+        raise ValueError("a candidate requires the pinned dynamic baseline")
     if dynamic_base is not None and (
-        serial is not None or mode not in REVIEWED_DYNAMIC
+        serial is not None or mode not in (*REVIEWED_DYNAMIC, CANDIDATE)
     ):
         raise ValueError("compare the dynamic baseline with a reviewed dynamic export")
-    _verify(alternate, DIGESTS[mode])
+    if mode == CANDIDATE:
+        _check_device_edit(dynamic_base, alternate)
+    _verify(alternate, candidate_digest(mode, digest))
     if serial is not None:
         _verify(serial, SERIAL)
     elif dynamic_base is not None:
@@ -251,7 +289,11 @@ def exercise(modules, shape, dev, index, seed, replays, *, timing_pattern="unifo
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("alternate", type=Path)
-    cli.add_argument("--mode", required=True, choices=tuple(DIGESTS))
+    cli.add_argument("--mode", required=True, choices=(*DIGESTS, CANDIDATE))
+    cli.add_argument(
+        "--candidate-digest",
+        help="trusted Python bundle SHA-256, only for dynamic-candidate",
+    )
     baseline = cli.add_mutually_exclusive_group(required=True)
     baseline.add_argument("--serial", type=Path)
     baseline.add_argument("--dynamic-base", type=Path, help="pinned dynamic export")
@@ -277,8 +319,14 @@ def main():
         cli.error("use a portable bitmask export for the AITER comparison")
     if opts.sweep and opts.mode not in DYNAMIC_MODES:
         cli.error("use a dynamic mode with --sweep")
-    if opts.dynamic_base and opts.mode not in REVIEWED_DYNAMIC:
+    if opts.dynamic_base and opts.mode not in (*REVIEWED_DYNAMIC, CANDIDATE):
         cli.error("use a reviewed dynamic mode with --dynamic-base")
+    if opts.mode == CANDIDATE and not opts.dynamic_base:
+        cli.error("use --dynamic-base with dynamic-candidate")
+    try:
+        digest = candidate_digest(opts.mode, opts.candidate_digest)
+    except ValueError as exc:
+        cli.error(str(exc))
     if not rocm.enabled(torch) or torch.cuda.device_count() != 1:
         cli.error("select one assigned MI355X by UUID")
     props = torch.cuda.get_device_properties(0)
@@ -302,6 +350,7 @@ def main():
         opts.alternate.resolve(),
         opts.mode,
         dynamic_base=opts.dynamic_base.resolve() if opts.dynamic_base else None,
+        digest=opts.candidate_digest,
     )
     dev = torch.device("cuda:0")
     rows = []
@@ -337,7 +386,7 @@ def main():
         "baseline_digest": None if opts.aiter else (SERIAL if opts.serial else DYNAMIC),
         "timing_pattern": opts.timing_pattern,
         "mode": opts.mode,
-        "candidate_digest": DIGESTS[opts.mode],
+        "candidate_digest": digest,
         "replays": opts.replays,
         "cases": rows,
         "flydsl": version("flydsl"),

@@ -333,3 +333,57 @@ also passed for each of the same two export digests.
 | --- | ---: | ---: |
 | `dynamic-scatter` | 1.984× | 2.223× |
 | `dynamic-combined` | 2.068× | 2.305× |
+
+## Reproduce the concurrent ATOM campaigns
+
+Two new KDA sessions ran on separate MI355X devices against the same
+`dynamic` implementation. The [count edit](../examples/rocm/zty_dynamic_fleet_counts_edits.json)
+uses aligned groups of four experts and two packed scans. The
+[scatter edit](../examples/rocm/zty_dynamic_fleet_scatter_edits.json)
+maps adjacent groups to the same XCD and preloads padding counts.
+Both sessions were reviewed separately. ATOM combined the two device
+bodies and reran the full sort with the original host and workspace.
+These sources differ from `dynamic-combined` above.
+
+Use the [original setup](#run-the-native-judge) with a fresh output directory
+and the verified `dynamic` export. In each compiler environment, give each
+process one allocated MI355X by UUID, pick an index from 0 through 3, and
+use a unique output file. Indices 0 and 2 use uniform inputs. Indices 1
+and 3 use biased inputs. Keep the same four indices for both compilers.
+
+```bash
+for variant in dynamic-fleet-counts dynamic-fleet-scatter dynamic-fleet; do
+  "$PY" "$DEMO/export_zty.py" "$ZTY" "$SORT/$variant" --moe-sort "$variant"
+done
+```
+
+```bash
+pattern=uniform
+if (( INDEX % 2 )); then pattern=biased; fi
+PYTHONDONTWRITEBYTECODE=1 "$PY" "$DEMO/bench_zty_sort.py" "$SORT/dynamic-fleet" \
+  --mode dynamic-fleet --dynamic-base "$SORT/dynamic" --index "$INDEX" \
+  --seed-base 9412187 --sweep --timing-pattern "$pattern" --replays 24 --out "$REPORT"
+```
+
+The ATOM worker used `--mode dynamic-candidate --candidate-digest`
+with the Python bundle SHA-256
+`543d3f29934dd8d09c1bc379afeac7d6c7fe710a93c8a0b5dbc41ef75b615ba9`.
+The named `dynamic-fleet` export reproduces the same bytes. For a new
+trusted device edit, obtain the expected digest independently from
+`python -m atom.lowering recipe fleet export-sort`. The custom mode
+requires the pinned dynamic baseline and an unchanged package layout,
+license and launcher. Run proposals only in isolated workers.
+
+The eight Podman processes ran 272 combinations of compiler, input and
+shape, with 39,168 checked graph replays per implementation. Each entry
+is the median of two graph ratios for 16,384 tokens relative to `dynamic`.
+
+| FlyDSL | 896 experts, 16 uniform | 896 experts, 16 biased | 385 experts, 9 uniform | 385 experts, 9 biased |
+| --- | ---: | ---: | ---: | ---: |
+| `0.2.2+zty.c9e477e` | 1.282× | 1.227× | 1.091× | 1.032× |
+| `0.6.0` | 1.280× | 1.231× | 1.086× | 1.029× |
+
+With nine picks on the branch compiler, five of the 17 lengths in each
+distribution were slower. The lowest median was 0.991× at 33 tokens
+with uniform inputs. These ratios describe the isolated sort. Evaluate
+each model deployment separately.

@@ -53,6 +53,21 @@ DYNAMIC_EDITS = {
         "scatter",
         "ebf61072b8900998e7c12e3b891cf1a05263637b4bdffa31aface112b6e4b527",
     ),
+    "dynamic-fleet-scatter": (
+        "dynamic",
+        "fleet_scatter",
+        "7cc73ae4ee8969714db3a15e7bef59a7717780b1b80113bc56ced66f44da7651",
+    ),
+    "dynamic-fleet-counts": (
+        "dynamic",
+        "fleet_counts",
+        "65ff5126af15d1b65c104c780a4197e3b945e5d937685294616d08483e5263c5",
+    ),
+    "dynamic-fleet": (
+        "dynamic-fleet-counts",
+        "fleet_scatter",
+        "d5049967c13365fbf5cfc4f8c3c1e5d8b7c915182b78b010c5b2cb18f28a635b",
+    ),
 }
 SORT_MODES = ("serial", "parallel", "bitmask", "dynamic", *DYNAMIC_EDITS, "reviewed")
 SORT_REVIEWED_SHA256 = {
