@@ -458,6 +458,52 @@ focus and guard inputs. A separate replay measured 1.0980× and 1.0910×.
 The [eight-card sweep](https://github.com/carlushuang/ATOM-dev/blob/zhcai_atom_lowering_dev1230/atom/lowering/kda/KIMI_K31.md#在运行时传入预填充长度)
 also changes activations and routes in each captured graph.
 
+### Include the merged projection
+
+The Kimi TP8 front can merge the shared gate/up, router and latent
+projections below 4096 tokens. In that case the 3584 latent columns
+start at column 2432 of each 6016-column BF16 row. Transferring only
+the slice can hide packing costs because cloning it makes the rows
+contiguous. The optional `--merged-front` suite transfers the complete
+matrix. It includes the same 11 lengths as `--runtime-lengths`, with
+workload IDs `front-t2049` through `front-t16384`. The reference passes
+a view into AITER. The FlyDSL submission packs it inside the measured
+function. At 4096 tokens and above, both receive packed latent rows.
+
+Use the runtime sorter from the previous section. The ATOM exporter
+needs the corresponding `--merged-front` switch. A submission that
+assumes 3584 columns at every length cannot serve this input contract.
+
+```bash
+python3 atom/lowering/kda/examples/kimi_moe/bench_shard.py export \
+  --kda "$KDA" --zty-sort "$WORK/k31-runtime-sort" --dynamic --wide \
+  --merged-front --out "$WORK/k31-front"
+for mode in cuda_graph eager; do
+  "$PY" "$DEMO/judge.py" "$WORK/k31-front-$mode" --task kimi_k31_moe \
+    --merged-front --solution "$WORK/k31-front" --mode "$mode" \
+    --image "$SERVING_IMAGE" --python /opt/venv/bin/python
+done
+```
+
+The [ATOM reference](../examples/rocm/kimi_k31_moe/atom_front.py)
+checks the last merged and first split shapes, 4095 and 4096. Use it
+as `kernel.py` with `baseline.py`, `front.py` and the KDA license in the
+cases directory. The corresponding ATOM request is
+`atom/lowering/kda/examples/kimi_moe/shard/front.json`. Inputs are
+synthetic. The first 2432 columns are finite sentinels. These timings
+include packing when required and exclude the preceding projection.
+
+With KDA `cbbb5be` and ATOM `40c57508` the six-file submission was
+`ab501eb8696ae3a7930b562ffa3409dbdede7819fc1766ccf5464353bbfa9a93`.
+On one MI355X it passed all 11 lengths in each KDA mode, including the
+independent eager worker. The geometric mean over AITER was 1.0795× for
+HIP graph replay (1.0507–1.0947×) and 1.1325× for eager execution
+(1.1159–1.1625×). ATOM measured 1.1087× and 1.1077× at 4095 and
+4096 tokens, respectively. The independent rerun measured 1.1178× and
+1.1132×. The [model verification](https://github.com/carlushuang/ATOM-dev/blob/zhcai_atom_lowering_dev1230/atom/lowering/kda/KIMI_K31.md#在真实权重上验证-zty-路径)
+also checks the merged view against the installed AITER implementation
+with the actual TP8 weights.
+
 ## Check the Kimi-K3.1-Pro reduction against AITER
 
 The [reduction probe](../examples/rocm/bench_k31_reduce.py) checks the
