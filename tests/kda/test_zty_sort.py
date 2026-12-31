@@ -283,36 +283,75 @@ def test_bitmask_sort_preserves_upstream_notice_and_host_checks():
         EXPORT["_bitmask_sort"](original, host + host)
 
 
-def test_dynamic_scatter_replay_changes_only_the_selected_stage(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", EXPORT["DYNAMIC_EDITS"])
+def test_dynamic_replay_preserves_unselected_stages(mode, tmp_path, monkeypatch):
     module = EXPORT["SORT_MODULE"]
     export = EXPORT["export_sort"]
     pinned = {module: _pinned_scan(), "LICENSE": b"license", "kernels/__init__.py": b""}
     monkeypatch.setitem(export.__globals__, "_pinned", lambda *args: pinned.copy())
     base, candidate = tmp_path / "base", tmp_path / "candidate"
     export(tmp_path, base, "dynamic")
-    # The local stub keeps only the signature of the upstream DPP helper.
-    # It must still replay every edit and reject the changed device digest.
+    # A stub scan exercises the rejection path even without the upstream Git tree.
     with pytest.raises(ValueError, match="module digest"):
-        export(tmp_path, candidate, "dynamic-scatter")
+        export(tmp_path, candidate, mode)
     assert not candidate.exists()
     before = (base / module).read_text()
     after = before
-    for edit in json.loads((ROOT / "zty_dynamic_scatter_edits.json").read_bytes()):
-        assert edit["path"] == module and after.count(edit["old"]) == 1
-        after = after.replace(edit["old"], edit["new"])
+    stages = []
+    current = mode
+    while current != "dynamic":
+        stages.append(current)
+        current = EXPORT["DYNAMIC_EDITS"][current][0]
+    for name in reversed(stages):
+        parent, stage, _ = EXPORT["DYNAMIC_EDITS"][name]
+        changes = json.loads((ROOT / f"zty_dynamic_{stage}_edits.json").read_bytes())
+        for edit in changes:
+            assert edit["path"] == module and after.count(edit["old"]) == 1
+            after = after.replace(edit["old"], edit["new"])
+        digest = hashlib.sha256(after.encode()).hexdigest()
+        monkeypatch.setitem(EXPORT["DYNAMIC_EDITS"], name, (parent, stage, digest))
     assert after != before
     assert (
-        before.split("    def scatter_masks")[0]
-        == after.split("    def scatter_masks")[0]
+        before.split("    def count_masks")[0] == after.split("    def count_masks")[0]
     )
+    if mode == "dynamic-scatter":
+        assert (
+            before.split("    def scatter_masks")[0]
+            == after.split("    def scatter_masks")[0]
+        )
+    elif mode == "dynamic-counts":
+        assert (
+            before.split("    def scatter_masks")[1]
+            == after.split("    def scatter_masks")[1]
+        )
     assert before.rsplit("    @flyc.jit", 1)[1] == after.rsplit("    @flyc.jit", 1)[1]
-    monkeypatch.setitem(
-        EXPORT["SCATTER_SHA256"], module, hashlib.sha256(after.encode()).hexdigest()
-    )
-    export(tmp_path, candidate, "dynamic-scatter")
+    export(tmp_path, candidate, mode)
     assert (candidate / module).read_text() == after
     assert (candidate / "kernel.py").read_bytes() == (base / "kernel.py").read_bytes()
     compile(after, module, "exec")
+
+
+@pytest.mark.parametrize("experts", [385, 896])
+def test_dynamic_count_groups_cover_all_experts_once(experts):
+    # Only the 896-expert layout permits aligned four-word loads. The
+    # workgroup permutation gives each of the eight XCDs whole cache lines.
+    width = 4 if experts % 4 == 0 else 1
+    groups = experts // width
+    lines, extra = divmod(experts // 32, 8)
+    seen = []
+    for block in range(experts):
+        slot, xcd = divmod(block, 8)
+        count = (lines + (xcd < extra)) * (32 // width)
+        start = (xcd * lines + min(xcd, extra)) * (32 // width)
+        group = start + slot if slot < count else groups
+        if experts % 32:
+            group = block
+        if group < groups:
+            seen.extend(group * width + j for j in range(width))
+    assert sorted(seen) == list(range(experts))
+    # Distinct picks cap each count at the actual token count, even when
+    # all tokens choose the same two experts. The paired scan cannot carry.
+    assert 16384 * (1 + (1 << 16)) < 1 << 31
 
 
 @pytest.mark.parametrize(("experts", "k"), [(385, 9), (896, 16)])
@@ -358,7 +397,7 @@ def test_replay_multifile_sort_edits_and_reject_partial_or_ambiguous_changes(
 
 
 @pytest.mark.parametrize(
-    "mode", ["parallel", "reviewed", "bitmask", "dynamic", "dynamic-scatter"]
+    "mode", ["parallel", "reviewed", "bitmask", "dynamic", *EXPORT["DYNAMIC_EDITS"]]
 )
 def test_bench_resolves_the_intended_sorter(mode, tmp_path, monkeypatch):
     pytest.importorskip("torch")
@@ -391,7 +430,7 @@ def test_bench_resolves_the_intended_sorter(mode, tmp_path, monkeypatch):
         assert modules[mode].run() == mode
         with pytest.raises(ValueError, match="fresh Python process"):
             probe["load"](serial, other, mode)
-    if mode == "dynamic-scatter":
+    if mode in EXPORT["DYNAMIC_EDITS"]:
         with patch.dict(sys.modules):
             for key in list(sys.modules):
                 if key == "kernels" or key.startswith("kernels."):

@@ -33,11 +33,27 @@ GEMM_FILES = {
     "kernels/fp8_gemm_utils.py": "5e46ffc4b11563f8b6a14ed580c7645e44e17acb1ef02421ff8bceacde1a052a",
 }
 SORT_MODULE = "kernels/moe_sorting_kernel.py"
-SORT_MODES = ("serial", "parallel", "bitmask", "dynamic", "dynamic-scatter", "reviewed")
-SCATTER_SHA256 = {
-    SORT_MODULE: "7dd39755055d9fbd0b7616513e36d574d0ad63b6b715a10ea92d96870f48bf48",
-    "kernel.py": "c76d1d0e866408c4da126d38a9b8c7383b99f25bb58ea7d228a83b388903de7b",
+DYNAMIC_HOST_SHA256 = "c76d1d0e866408c4da126d38a9b8c7383b99f25bb58ea7d228a83b388903de7b"
+# Each stage was reviewed separately against dynamic. Also pin the result
+# of applying the non-overlapping edits together.
+DYNAMIC_EDITS = {
+    "dynamic-scatter": (
+        "dynamic",
+        "scatter",
+        "7dd39755055d9fbd0b7616513e36d574d0ad63b6b715a10ea92d96870f48bf48",
+    ),
+    "dynamic-counts": (
+        "dynamic",
+        "counts",
+        "c51cb4f4edf233268f4fb0c6abba62944297ed14479d356bf75a3f04779f24be",
+    ),
+    "dynamic-combined": (
+        "dynamic-counts",
+        "scatter",
+        "ebf61072b8900998e7c12e3b891cf1a05263637b4bdffa31aface112b6e4b527",
+    ),
 }
+SORT_MODES = ("serial", "parallel", "bitmask", "dynamic", *DYNAMIC_EDITS, "reviewed")
 SORT_REVIEWED_SHA256 = {
     SORT_MODULE: "d73db57d855b558a6353e02e5b0d0489da28961eb5d25cc51e917b1ae952b288",
     "kernel.py": "fe5eb8204099ce1ad24a9e90fae6ec7b691e491d6402e387b3a1f32d1e7e03c0",
@@ -504,17 +520,31 @@ def _bitmask_sort(
     return device.encode(), entry.encode()
 
 
+def _dynamic_device(data: bytes, mode: str) -> bytes:
+    if mode == "dynamic":
+        return data
+    base, stage, digest = DYNAMIC_EDITS[mode]
+    return _reviewed(
+        _dynamic_device(data, base),
+        SORT_MODULE,
+        f"zty_dynamic_{stage}_edits.json",
+        digest,
+    )
+
+
 def export_sort(checkout: Path, solution: Path, mode: str = "serial") -> None:
     if mode not in SORT_MODES:
         raise ValueError("expected expert scan mode from " + ", ".join(SORT_MODES))
     blobs = _pinned(checkout, SORT_FILES)
     blobs["kernel.py"] = (ROOT / "zty_moe_sort/kernel.py").read_bytes()
-    if mode in ("bitmask", "dynamic", "dynamic-scatter"):
+    if mode in ("bitmask", "dynamic", *DYNAMIC_EDITS):
         blobs[SORT_MODULE], blobs["kernel.py"] = _bitmask_sort(
             blobs[SORT_MODULE], blobs["kernel.py"], dynamic=mode != "bitmask"
         )
-        if mode == "dynamic-scatter":
-            blobs = _replay(blobs, "zty_dynamic_scatter_edits.json", SCATTER_SHA256)
+        if mode in DYNAMIC_EDITS:
+            if hashlib.sha256(blobs["kernel.py"]).hexdigest() != DYNAMIC_HOST_SHA256:
+                raise ValueError("unexpected dynamic sort launcher")
+            blobs[SORT_MODULE] = _dynamic_device(blobs[SORT_MODULE], mode)
     else:
         blobs[SORT_MODULE] = _sort_body(blobs[SORT_MODULE], parallel=mode == "parallel")
         if mode == "reviewed":

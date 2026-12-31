@@ -22,12 +22,17 @@ PARALLEL = "cb58e7f7a05f43c830eea8c6083fc99d43e2636941e716c7bf31949fce13a506"
 REVIEWED = "c91c5c395eae52408932538b13f9f21c69560cc2e16171e411473eb217082017"
 BITMASK = "cdf40dad5523ef4c6e246a64ef6cabf870003e7d920ade1b0d073fadbff23004"
 DYNAMIC = "a1479404b8fe0a3eccccf9dfc4ab7c837041563a43b6c3a89c163d053402b7d2"
-DYNAMIC_MODES = ("dynamic", "dynamic-scatter")
+REVIEWED_DYNAMIC = {
+    "dynamic-scatter": "303d5df2e0c40d619408200f67b873acebc699e7486bc5b80975d65c2bb01e1a",
+    "dynamic-counts": "a9b98d98336c80fd4978b01c9dd7c8e22db0ab058dbd45ed7b7d08750acc428c",
+    "dynamic-combined": "aaa17cd82c366d992d73fee2e2a6b3c401a251ad11f3ca991943938783143bd0",
+}
+DYNAMIC_MODES = ("dynamic", *REVIEWED_DYNAMIC)
 DIGESTS = {
     "parallel": PARALLEL,
     "bitmask": BITMASK,
     "dynamic": DYNAMIC,
-    "dynamic-scatter": "303d5df2e0c40d619408200f67b873acebc699e7486bc5b80975d65c2bb01e1a",
+    **REVIEWED_DYNAMIC,
     "reviewed": REVIEWED,
 }
 LENGTHS = (
@@ -69,8 +74,10 @@ def aiter_sort(ids, weights):
 
 
 def load(serial, alternate, mode, *, dynamic_base=None):
-    if dynamic_base is not None and (serial is not None or mode != "dynamic-scatter"):
-        raise ValueError("compare the dynamic baseline with dynamic-scatter")
+    if dynamic_base is not None and (
+        serial is not None or mode not in REVIEWED_DYNAMIC
+    ):
+        raise ValueError("compare the dynamic baseline with a reviewed dynamic export")
     _verify(alternate, DIGESTS[mode])
     if serial is not None:
         _verify(serial, SERIAL)
@@ -270,16 +277,18 @@ def main():
         cli.error("use a portable bitmask export for the AITER comparison")
     if opts.sweep and opts.mode not in DYNAMIC_MODES:
         cli.error("use a dynamic mode with --sweep")
-    if opts.dynamic_base and opts.mode != "dynamic-scatter":
-        cli.error("use --mode dynamic-scatter with --dynamic-base")
+    if opts.dynamic_base and opts.mode not in REVIEWED_DYNAMIC:
+        cli.error("use a reviewed dynamic mode with --dynamic-base")
     if not rocm.enabled(torch) or torch.cuda.device_count() != 1:
         cli.error("select one assigned MI355X by UUID")
     props = torch.cuda.get_device_properties(0)
     cards = rocm.visible_devices()
     pci = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}"
     compilers = ("0.2.2+zty.c9e477e", "0.6.0")
-    if opts.serial or opts.aiter:
-        compilers = (compilers[int(opts.aiter)],)
+    if opts.serial:
+        compilers = compilers[:1]
+    elif opts.aiter:
+        compilers = compilers[1:]
     if (
         len(cards) != 1
         or cards[0].pci_bus.split(".")[0] != pci

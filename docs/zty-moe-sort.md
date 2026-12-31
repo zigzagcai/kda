@@ -40,6 +40,9 @@ duplicate picks, a padded token batch or an accumulation buffer.
   the four fixed judge shapes.
 * `dynamic-scatter` replays the [reviewed scatter stage](#reviewed-scatter-stage)
   on top of `dynamic`. The two exports use the same host code.
+* `dynamic-counts` replays the [reviewed count stage](#count-and-scatter-together).
+  `dynamic-combined` applies both edits to the same launcher. All three
+  reviewed exports keep `make_masks` and the host entry unchanged.
 
 ## Run the native judge
 
@@ -270,3 +273,52 @@ mean of the per-length medians over all 11 tested lengths above 2048.
 For nine biased picks, the original `dynamic` graph was faster at all
 11 lengths on both compilers. Keep the scatter change opt-in. The
 launcher result alone cannot predict model latency.
+
+## Count and scatter together
+
+The ATOM kernel agent targeted `zty_dyn_mask_counts_e896_g512.kd` in
+the same TP8 profile. Its fifth submission changed only `count_masks`.
+The [count replacement](../examples/rocm/zty_dynamic_counts_edits.json)
+loads four adjacent mask words for 896 experts. It distributes cache
+lines across eight XCDs and packs two population counts per 32-bit
+scan. Each expert can occur at most once per token. At 16,384 tokens
+neither 16-bit field can overflow or affect its neighbor. The odd
+385-expert layout uses one word and a linear workgroup index. All
+threads in a workgroup take the same branch around the LDS barrier.
+
+The exporter checks the reviewed count module before applying the
+scatter edits and verifies the resulting module again. The two export
+digests are `a9b98d98336c80fd4978b01c9dd7c8e22db0ab058dbd45ed7b7d08750acc428c`
+for counts and `aaa17cd82c366d992d73fee2e2a6b3c401a251ad11f3ca991943938783143bd0`
+for the combination.
+
+```bash
+for variant in dynamic-counts dynamic-combined; do
+  "$PY" "$DEMO/export_zty.py" "$ZTY" "$SORT/$variant" --moe-sort "$variant"
+done
+```
+
+Repeat the [scatter comparison](#reviewed-scatter-stage) with each of
+these two variants. Use seed bases 4920502 and 7198381, the same index
+rotation and the original `dynamic` as the baseline for each variant.
+Each comparison passed 52,224 input-changing graph replays per arm.
+Both measurements use the same input seeds. The combined ratios come
+from timing the complete launcher directly.
+
+Each cell gives graph / eager speedup. The two ranges use the
+geometric mean of the per-length medians across 11 tested lengths.
+
+| Compiler | Picks | Routes | Counts, 2049–16384 | Combined, 2049–16384 | Combined, 16384 |
+| --- | ---: | --- | ---: | ---: | ---: |
+| zty | 16 | biased | 1.104 / 1.129 | 1.139 / 1.176 | 1.222 / 1.278 |
+| zty | 16 | uniform | 1.093 / 1.111 | 1.128 / 1.152 | 1.163 / 1.175 |
+| 0.6.0 | 16 | biased | 1.107 / 1.131 | 1.134 / 1.167 | 1.221 / 1.265 |
+| 0.6.0 | 16 | uniform | 1.092 / 1.115 | 1.123 / 1.154 | 1.168 / 1.190 |
+| zty | 9 | biased | 1.000 / 0.999 | 0.986 / 0.984 | 0.993 / 0.992 |
+| zty | 9 | uniform | 1.000 / 0.999 | 0.999 / 0.998 | 1.012 / 1.019 |
+| 0.6.0 | 9 | biased | 0.999 / 0.998 | 0.989 / 0.986 | 0.995 / 0.997 |
+| 0.6.0 | 9 | uniform | 0.999 / 0.999 | 1.003 / 1.003 | 1.012 / 1.017 |
+
+With 16 picks the lowest per-length median for the combined graph was
+1.045× in this range. With nine picks and biased routes the original
+`dynamic` remained faster. Use the combined export selectively.

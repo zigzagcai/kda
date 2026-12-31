@@ -1,0 +1,6 @@
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-FileCopyrightText: Copyright (c) 2025 FlyDSL Project Contributors
+SPDX-License-Identifier: Apache-2.0
+
+Reviewed ATOM kernel agent replacements for count_masks in the dynamic
+sort export based on zigzagcai/zty_FlyDSL at c9e477e59005a72915c7d3b779761ee6c25bb489.
