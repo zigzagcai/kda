@@ -917,6 +917,30 @@ comparisons, minimum cosine similarity exceeded 0.99999970 and maximum
 relative L2 error was below 0.000774. These are optional experiments.
 None consistently beat the synchronized baseline across modes.
 
+On a separate MI355X, the ATOM adapter and native judge scored the
+same five exports with `0.2.2+zty.c9e477e` and HIP 7.18.26481. The
+`artifact_digest` for each package matched across the adapter, its
+independent rerun and both native modes. All five passed correctness.
+None passed ATOM's microbenchmark speed gate. The native ratios below
+are geometric means over `routed` and `balanced`. The ATOM columns
+give the focus and guard paired speedups for each run.
+
+| Export | ATOM judge | Independent rerun | Native graph | Native eager |
+| --- | ---: | ---: | ---: | ---: |
+| `bm96` | 0.993 / 0.993 | 0.985 / 0.997 | 0.991 | 0.987 |
+| `bm128` | 0.997 / 1.004 | 1.002 / 1.002 | 1.004 | 0.994 |
+| `bm128-bn512` | 0.959 / 0.963 | 0.961 / 0.969 | 0.966 | 0.956 |
+| `bm128-bn512-all` | 0.885 / 0.889 | 0.887 / 0.891 | 0.897 | 0.887 |
+| `bm128p64` | 0.954 / 0.957 | 0.955 / 0.956 | 0.963 | 0.960 |
+
+The [ATOM native sorter check](https://github.com/carlushuang/ATOM-dev/blob/zhcai_atom_lowering_dev1230/atom/lowering/kda/examples/zty_moe/check_sort.py)
+also tests the three embedded device functions. Local atomic increments
+can assign different positions within one expert's workgroup segment.
+Verify the inverse permutation, the per-workgroup offsets, the actual
+and padded counts, every weight and the unused tail. Use 128 workgroups
+for `--bm128-reviewed` and 16 for the five exports above. This check
+leaves the bitwise final-output comparison unchanged.
+
 ### Kimi-K3.1-Pro A16W4 routed shard
 
 One MI355X ran the native KDA judge and the ATOM adapter on a single
