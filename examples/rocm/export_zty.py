@@ -10,6 +10,7 @@ import json
 import shutil
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from string import Template
 
@@ -93,6 +94,27 @@ BM16_FILES = {
     **MOE_COMMON,
     BM16_HELPERS: "b9468e75bec79ab9831865088181a73a2eb401e1daca160f00539d30a0b00201",
     BM16_MODULE: "2c0694866f3c1270afae380453978874cf507c3663b3afe0f92b73e4ec4ecc1f",
+}
+# Pointer-based, full 16384-token MoE implementations. Keep the source
+# identity separate from the synchronized export used for judging.
+MOE_TILES = {
+    "bm128": (BM16_HELPERS, BM16_FILES[BM16_HELPERS]),
+    "bm128-bn512": (
+        "kimi_fp4_moe_16384_opt_bm128_bn512.py",
+        "e91ccfe86edac9b008853a88f33055b5ba551fa1c6eb7e3fd14649c8556bbb83",
+    ),
+    "bm128-bn512-all": (
+        "kimi_fp4_moe_16384_opt_bm128_bn512_all.py",
+        "0f49a2753a25eec183b8bebbbb4eb0fe7aedfbdd3f3217977e59b663bbbcd4ff",
+    ),
+    "bm96": (
+        "kimi_fp4_moe_16384_opt_bm96.py",
+        "98ce12eb9b50d7e9ff9ebdba6913b30e621ff3aba5e084453b73f01e6ab3c0a1",
+    ),
+    "bm128p64": (
+        "kimi_fp4_moe_16384_opt_bm128p64.py",
+        "5949bb0819e7d19466dc312ce3ddfcb202906a65b6ad22783f7b5988e1b781bf",
+    ),
 }
 
 
@@ -219,6 +241,38 @@ def _section(source: str, start: str, end: str, *, label: str = "BM16") -> str:
     ):
         raise ValueError(f"unexpected zty {label} section {start!r}")
     return source[source.index(start) : source.index(end)]
+
+
+def _protect_bm96_scales(data: bytes) -> bytes:
+    """Keep the fourth wave out of GEMM2's three 32-row scale subtiles."""
+    source = data.decode()
+    start = "            def stage_a_scale_tile(scale_k_tile: int, slot: int):\n"
+    stop = "\n            def load_a_scale_tile(slot: int):"
+    section = _section(source, start, stop, label="BM96")
+    symbol = "E512_BM96_BN512_v0_spillcheck"
+    if (
+        source.count(symbol) != 1
+        or "MXFP4_BLOCK_M = 96\n" not in source
+        or section.count("+ wave_id * scale_sub_dw") != 1
+        or section.count("vector.store(") != 1
+    ):
+        raise ValueError("unexpected zty BM96 scale staging")
+    # Wave 3 in slot 0 would overwrite slot 1, and in slot 1 it would
+    # write past the scale allocation. Leave the later barrier converged.
+    guarded = (
+        start
+        + "                # KDA: BM96 has three scale subtiles per slot.\n"
+        + "                active = arith.cmpi(CmpIPredicate.ult, wave_id, arith.constant(tile_m // 32, index=True))\n"
+        + "                copy = scf.IfOp(active)\n"
+        + "                with ir.InsertionPoint(copy.then_block):\n"
+        + textwrap.indent(section.removeprefix(start), "    ")
+        + "                    scf.YieldOp([])\n"
+    )
+    return (
+        source.replace(section, guarded)
+        .replace(symbol, "E512_BM96_BN512_v1_scales")
+        .encode()
+    )
 
 
 def _bm16(blobs: dict[str, bytes], mode: str) -> None:
@@ -563,17 +617,35 @@ def export(
     bm128_storemask: bool = False,
     bm128_reviewed: bool = False,
     bm16: str | None = None,
+    moe_tiles: str | None = None,
 ) -> None:
     if bm16 not in (None, "atomic", "ordered", "reviewed"):
         raise ValueError("expected atomic, ordered or reviewed BM16")
+    if moe_tiles is not None and moe_tiles not in MOE_TILES:
+        raise ValueError("unknown zty MoE tile configuration")
     if (
-        sum((tuned, xcd, xcd_skip_padding, bm128_storemask, bm128_reviewed, bool(bm16)))
+        sum(
+            (
+                tuned,
+                xcd,
+                xcd_skip_padding,
+                bm128_storemask,
+                bm128_reviewed,
+                bool(bm16),
+                bool(moe_tiles),
+            )
+        )
         > 1
     ):
         raise ValueError("Choose one zty optimization")
     # Never import the checkout or execute its GPU selection or benchmark scripts.
-    pointer = bm128_storemask or bm128_reviewed
-    files = STOREMASK_FILES if pointer else SOURCES
+    pointer = bm128_storemask or bm128_reviewed or bool(moe_tiles)
+    if moe_tiles:
+        module, expected = MOE_TILES[moe_tiles]
+        files = {**MOE_COMMON, module: expected}
+    else:
+        module = STOREMASK_MODULE if pointer else MOE_MODULE
+        files = STOREMASK_FILES if pointer else SOURCES
     blobs = _pinned(checkout, BM16_FILES if bm16 else files)
     shared = "kimi_fp4_moe_16384.py"
     blobs[shared] = _helpers(blobs[shared], bm16=bool(bm16), pointers=pointer)
@@ -581,8 +653,9 @@ def export(
         _bm16(blobs, bm16)
         _write(solution, blobs)
         return
-    module = STOREMASK_MODULE if pointer else MOE_MODULE
     blobs[module] = _protect_lds(blobs[module])
+    if moe_tiles == "bm96":
+        blobs[module] = _protect_bm96_scales(blobs[module])
     if tuned:
         blobs[MOE_MODULE] = _tune_gemm2(blobs[MOE_MODULE])
     if xcd or xcd_skip_padding:
@@ -714,6 +787,11 @@ def main(argv=None):
         help="replay the reviewed pointer-based BM128 design with triple-buffered GEMM1",
     )
     optimization.add_argument(
+        "--moe-tiles",
+        choices=tuple(MOE_TILES),
+        help="export a pointer-based full MoE schedule from zty_dev_moe",
+    )
+    optimization.add_argument(
         "--bm16",
         choices=("ordered", "reviewed", "atomic"),
         help="small MoE at 4..128 tokens, ordered baseline, reviewed candidate or atomic diagnostic",
@@ -765,6 +843,7 @@ def main(argv=None):
             bm128_storemask=args.bm128_storemask,
             bm128_reviewed=args.bm128_reviewed,
             bm16=args.bm16,
+            moe_tiles=args.moe_tiles,
         )
     if args.moe_task is not None:
         export_task(args.checkout, args.moe_task)

@@ -80,6 +80,14 @@ replay with changed routes. Preserve the GEMM1 workgroup barrier before
 reusing an LDS slot. Per-wave waits alone can leave other waves reading
 the previous tile.
 
+In the branch's BM96 and BM128+64 kernels, compute padded row counts
+using integer ceiling division. A bit mask only works for power-of-two
+tiles. GEMM2 stores one 256-byte scale group per 32 rows in each LDS
+slot. BM96 has three such groups. Guard the fourth wave's scale copy
+and keep the subsequent workgroup barrier unconditional. BM128+64 has
+six groups, so issue a second copy for waves 0 and 1. Check both slots
+and the final expert block on a replay with changed routing.
+
 For the small-batch BM16 path (4, 8, 16, 32, 64 or 128 tokens), preserve
 the GEMM2 barrier between the last read of the A tile and the first store
 of accumulators to the same LDS. All four waves must reach it. Decode the

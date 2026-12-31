@@ -31,7 +31,8 @@ is an optional replay of a kernel agent experiment.
 The MXFP4 scatter, full MoE and BM16 tasks use synthetic inputs with hidden size 7,168, intermediate size 512,
 385 experts including one shared expert and nine routes. The scatter and
 full MoE tasks use 16,384 tokens. BM16 handles 4, 8, 16, 32, 64 and 128
-tokens. Kimi-K3.1-Pro has different expert counts, routing
+tokens. The full MoE also supports [five fixed tile configurations](#full-moe-tile-configurations)
+from the branch, including BM96 and BM128+64. Kimi-K3.1-Pro has different expert counts, routing
 and intermediate dimensions. These numbers describe the branch's kernels
 only. Use the actual checkpoint and its own operators to evaluate a model.
 
@@ -840,6 +841,81 @@ Inputs, expert weights and scales were changed and restored during replay.
 The reviewed outputs matched the synchronized baseline bitwise, including
 at 1,152 and 1,533 blocks. These are synthetic 385-expert results. Use
 the separate 896-expert task below for the Kimi-K3.1-Pro layout.
+
+### Full MoE tile configurations
+
+`--moe-tiles` selects a pointer-based implementation from the pinned
+`zty_dev_moe` checkout. Each export contains the requested module, its
+dependencies, the original license and the same GEMM1 barrier before
+reusing LDS. The independent task and ATOM reference always use the
+synchronized `opt_simplify` implementation. The source paths and their
+expected digests are in [export_zty.py](../examples/rocm/export_zty.py).
+
+| `--moe-tiles` | Rows per expert block | GEMM1 / GEMM2 columns | Source file after `kimi_fp4_moe_16384_` |
+| --- | ---: | ---: | --- |
+| `bm128` | 128 | 256 / 256 | `opt.py` |
+| `bm128-bn512` | 128 | 256 / 512 | `opt_bm128_bn512.py` |
+| `bm128-bn512-all` | 128 | 512 / 512 | `opt_bm128_bn512_all.py` |
+| `bm96` | 96 | 512 / 512 | `opt_bm96.py` |
+| `bm128p64` | 192 | 256 / 256 | `opt_bm128p64.py` |
+
+BM96 failed the initial bitwise comparison. Each of its two GEMM2 LDS
+scale slots holds three 32-row groups. The original four-wave copy let
+wave 3 in slot 0 write into slot 1 and wave 3 in slot 1 write beyond the
+allocation. The export predicates the copy on `wave_id < tile_m // 32`,
+keeps all four waves at the workgroup barrier and gives the corrected
+kernel a distinct name. The source checkout stays unchanged.
+
+To score a single configuration with the native judge, use a new directory
+and the allocated GPU and toolchain from the [judge example](#run-the-judge).
+
+```bash
+tile=bm96
+dir="$WORK/tile-$tile"
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$dir/solution" --moe-tiles "$tile" \
+  --task "$dir/kimi_moe"
+for mode in cuda_graph eager; do
+  "$PY" "$DEMO/judge.py" "$dir/$mode" --task kimi_moe --zty-checkout "$ZTY" \
+    --solution "$dir/solution" --mode "$mode" --language flydsl
+done
+```
+
+The judge reconstructs the task independently. For the in-process
+[graph checks](#check-all-rows-and-graph-input-changes), mount
+`"$dir/kimi_moe/baseline"` at `/baseline` and `"$dir/solution"` at
+`/solution`, both read-only. Use a fresh compiler cache for each pair.
+Run the probe in the pinned worker with the following arguments.
+
+```bash
+index=0
+python /demo/bench_zty_xcd.py /baseline /solution --moe-tiles "$tile" \
+  --index "$index" --seed-base 5943001 --out /out/check.json
+```
+
+Each of eight MI355X GPUs ran all five configurations in a rotating
+order with two route distributions per configuration. Indices 0–7 gave
+seeds 5943001–5943016. Each implementation ran eight rounds per mode,
+four warmups and 21 timed samples per round. The table gives the median
+of the eight within-case baseline/candidate time ratios for each
+distribution. The first number uses the normal routed weights and the
+second uses normalized routed weights.
+
+| Tile | Graph speedup | Eager speedup |
+| --- | ---: | ---: |
+| `bm128` | 0.9996 / 0.9989 | 0.9998 / 1.0006 |
+| `bm128-bn512` | 0.9652 / 0.9637 | 0.9629 / 0.9647 |
+| `bm128-bn512-all` | 0.8972 / 0.8951 | 0.8901 / 0.8899 |
+| `bm96` | 0.9997 / 1.0027 | 0.9932 / 0.9983 |
+| `bm128p64` | 0.9658 / 0.9669 | 0.9650 / 0.9659 |
+
+All 80 cases matched the baseline bitwise, including 3,600 checked graph
+replays. The tests changed and restored inputs, expert weights and
+scales, and covered both concentrated routes and maximum padding.
+The observed block counts were 1,539 and 1,916 for BM96, 1,152 and 1,533
+for BM128, and 774 and 1,150 for BM128+64. Across 320 full PyTorch
+comparisons, minimum cosine similarity exceeded 0.99999970 and maximum
+relative L2 error was below 0.000774. These are optional experiments.
+None consistently beat the synchronized baseline across modes.
 
 ### Kimi-K3.1-Pro A16W4 routed shard
 

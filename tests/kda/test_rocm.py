@@ -748,7 +748,18 @@ def test_zty_bm128_replays_every_edit_after_lds_protection(tmp_path, monkeypatch
     assert (tmp_path / "edited").read_bytes() == after
 
 
-@pytest.mark.parametrize("option", ["--tuned", "--bm128-storemask"])
+@pytest.mark.parametrize(
+    "option",
+    [
+        "--tuned",
+        "--bm128-storemask",
+        "bm128",
+        "bm128-bn512",
+        "bm128-bn512-all",
+        "bm96",
+        "bm128p64",
+    ],
+)
 def test_zty_atom_reference_is_independent_of_submission(tmp_path, monkeypatch, option):
     import runpy
     import subprocess
@@ -774,11 +785,32 @@ def test_zty_atom_reference_is_independent_of_submission(tmp_path, monkeypatch, 
         "kernels/layout_utils.py": b"from kernels.kernels_common import x\n",
         "LICENSE": b"preserve this notice",
     }
-    pointer = option == "--bm128-storemask"
+    tile = option in script["MOE_TILES"]
+    flags = ["--moe-tiles", option] if tile else [option]
+    pointer = option == "--bm128-storemask" or tile
     shared = "kimi_fp4_moe_16384.py"
     submitted = script["STOREMASK_MODULE"] if pointer else module
+    if tile:
+        submitted = script["MOE_TILES"][option][0]
+        with pytest.raises(ValueError, match="one zty optimization"):
+            script["export"](
+                tmp_path, tmp_path / "bad", moe_tiles=option, bm128_reviewed=True
+            )
+        with pytest.raises(ValueError, match="unknown zty"):
+            script["export"](tmp_path, tmp_path / "bad", moe_tiles="../other")
     if pointer:
         blobs[submitted] = blobs[module].replace(b"TOKEN", b"_ptr_view_safe")
+        if option == "bm96":
+            blobs[submitted] += (
+                b"MXFP4_BLOCK_M = 96\n"
+                b"module_name = 'E512_BM96_BN512_v0_spillcheck'\n"
+                b"def outer():\n    if True:\n        if True:\n"
+                b"            def stage_a_scale_tile(scale_k_tile: int, slot: int):\n"
+                b"                lds_idx = slot * scale_slot_dw + wave_id * scale_sub_dw\n"
+                b"                vector.store(s, lds_scale_i32, [lds_idx])\n\n"
+                b"            def load_a_scale_tile(slot: int):\n"
+                b"                return slot\n"
+            )
         blobs[shared] += (
             b"_DLPACK_SAFE = (torch.uint8,)\n"
             b"def _view_safe(t): return t\n"
@@ -794,19 +826,28 @@ def test_zty_atom_reference_is_independent_of_submission(tmp_path, monkeypatch, 
 
     _pin_moe_fixture(script, tmp_path, read)
     group = "STOREMASK_FILES" if pointer else "SOURCES"
-    if pointer:
+    if tile:
+        _pin_moe_fixture(script, tmp_path, read, "MOE_COMMON")
+        script["MOE_TILES"][option] = (
+            submitted,
+            hashlib.sha256(blobs[submitted]).hexdigest(),
+        )
+        expected = [*script["MOE_COMMON"], submitted]
+    elif pointer:
         _pin_moe_fixture(script, tmp_path, read, group)
+    if not tile:
+        expected = list(script[group])
     reads.clear()
     monkeypatch.setattr(subprocess, "check_output", read)
     solution, baseline = tmp_path / "solution", tmp_path / "baseline"
     main = script["main"]
-    args = [str(tmp_path), str(solution), option, "--atom-reference"]
+    args = [str(tmp_path), str(solution), *flags, "--atom-reference"]
     for path in (tmp_path, solution, solution / "cases"):
         with pytest.raises(SystemExit):
             main([*args, str(path)])
     assert not reads and not solution.exists()
     main([*args, str(baseline)])
-    assert reads == [*script[group], *script["SOURCES"]]
+    assert reads == [*expected, *script["SOURCES"]]
     assert "from .atom_cases import make_cases" in (baseline / "kernel.py").read_text()
     assert (baseline / "oracle.py").is_file() and not (solution / "oracle.py").exists()
     assert "from ..kernels." in (baseline / "kernels/layout_utils.py").read_text()
@@ -814,12 +855,26 @@ def test_zty_atom_reference_is_independent_of_submission(tmp_path, monkeypatch, 
     assert "from .kernels." in (baseline / module).read_text()
     assert "from kernels." in (solution / submitted).read_text()
     assert "from_c_void_p" not in (baseline / shared).read_text()
+    if option == "bm96":
+        edited = (solution / submitted).read_text()
+        compile(edited, submitted, "exec")
+        assert "wave_id, arith.constant(tile_m // 32, index=True)" in edited
+        assert "E512_BM96_BN512_v1_scales" in edited
+        assert "                    vector.store(" in edited
+        assert "scf.YieldOp([])\n\n            def load_a_scale_tile" in edited
+        for bad in (
+            edited.encode(),
+            blobs[submitted].replace(b"96\n", b"128\n"),
+            blobs[submitted] * 2,
+        ):
+            with pytest.raises(ValueError, match="BM96"):
+                script["_protect_bm96_scales"](bad)
     if pointer:
         assert not (solution / module).exists() and not (baseline / submitted).exists()
         assert "flyc.from_c_void_p" in (solution / shared).read_text()
         assert Path(submitted).stem in (solution / "kernel.py").read_text()
         task = tmp_path / "kimi_moe"
-        main([str(tmp_path), str(tmp_path / "second"), option, "--task", str(task)])
+        main([str(tmp_path), str(tmp_path / "second"), *flags, "--task", str(task)])
         assert not (task / "baseline" / submitted).exists()
         assert (task / "baseline" / module).is_file()
     else:
@@ -833,5 +888,5 @@ def test_zty_atom_reference_is_independent_of_submission(tmp_path, monkeypatch, 
         main([*args, str(tmp_path / "other")])
     blobs[submitted] += b"# changed\n"
     with pytest.raises(ValueError, match="unexpected zty_dev_moe blob"):
-        main([str(tmp_path), str(tmp_path / "other"), option])
+        main([str(tmp_path), str(tmp_path / "other"), *flags])
     assert not (tmp_path / "other").exists()

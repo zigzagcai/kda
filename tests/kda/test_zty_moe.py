@@ -21,14 +21,37 @@ def xcd(monkeypatch):
     return runpy.run_path(str(demo / "bench_zty_xcd.py"))
 
 
-@pytest.mark.parametrize("blocks", [1152, 1533])
-def test_xcd_route_extremes_preserve_unique_valid_ids(xcd, blocks):
-    ids = xcd["extreme_routes"](blocks, "cpu")
-    assert ids.shape == (16384, 8) and ids.dtype == torch.int32
-    assert ids.min() >= 0 and ids.max() < 384
-    assert torch.all(torch.diff(ids.sort(dim=1).values, dim=1) > 0)
-    counts = torch.bincount(ids.flatten(), minlength=384)
-    assert ((counts + 127) // 128).sum().item() + 128 == blocks
+@pytest.mark.parametrize(
+    "block_m,concentrated,padded",
+    [(96, 1539, 1916), (128, 1152, 1533), (192, 774, 1150)],
+)
+def test_xcd_route_extremes_preserve_unique_valid_ids(
+    xcd, block_m, concentrated, padded
+):
+    assert xcd["route_blocks"](block_m) == (concentrated, padded)
+    for blocks in (concentrated, padded):
+        ids = xcd["extreme_routes"](blocks, "cpu", block_m)
+        assert ids.shape == (16384, 8) and ids.dtype == torch.int32
+        assert ids.min() >= 0 and ids.max() < 384
+        assert torch.all(torch.diff(ids.sort(dim=1).values, dim=1) > 0)
+        counts = torch.bincount(ids.flatten(), minlength=384)
+        assert (counts > 0).sum() == (8 if blocks == concentrated else 384)
+        shared = (16384 + block_m - 1) // block_m
+        assert ((counts + block_m - 1) // block_m).sum().item() + shared == blocks
+    with pytest.raises(ValueError, match="sorted blocks"):
+        xcd["extreme_routes"](padded + 1, "cpu", block_m)
+
+
+def test_pointer_tiles_use_distinct_pinned_exports(xcd, tmp_path):
+    tiles = xcd["MOE_TILES"]
+    assert sorted(tiles) == sorted(xcd["TILE_DIGESTS"])
+    assert len(set(xcd["TILE_DIGESTS"].values())) == len(tiles) == 5
+    for tile in tiles:
+        assert xcd["_selected"]({"baseline": None, tile: None}) == tile
+        with pytest.raises(ValueError, match="pinned export"):
+            xcd["_implementations"](tmp_path, tmp_path, moe_tiles=tile)
+        with pytest.raises(ValueError, match="baseline alone"):
+            xcd["_implementations"](tmp_path, tmp_path, tmp_path, moe_tiles=tile)
 
 
 def test_xcd_check_rejects_stale_code_or_reused_jit_keys(xcd, tmp_path):
