@@ -6,6 +6,7 @@
 import importlib
 import runpy
 import sys
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,13 +34,7 @@ def test_route_seed_and_domain(skewed):
     assert not torch.equal(ids, sample(811)[1])
 
 
-def test_shard_uses_bytes_across_worker_boundary(monkeypatch):
-    calls = []
-
-    def fused(*args, **kw):
-        calls.append((args, kw))
-        return args[0].clone()
-
+def _mock_aiter(monkeypatch, fused):
     fake = SimpleNamespace(
         dtypes=SimpleNamespace(fp4x2=torch.uint8),
         QuantType=SimpleNamespace(per_1x32="scale"),
@@ -49,8 +44,20 @@ def test_shard_uses_bytes_across_worker_boundary(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "aiter.fused_moe", SimpleNamespace(fused_moe=fused)
     )
-    x = torch.zeros(8, 64, dtype=torch.bfloat16)
-    first, second, s1, s2 = [torch.zeros(64, dtype=torch.uint8) for _ in range(4)]
+    byte = torch.zeros(1, dtype=torch.uint8)
+    return byte.expand(896, 768, 1792), byte.expand(896, 3584, 192)
+
+
+def test_shard_uses_bytes_across_worker_boundary(monkeypatch):
+    calls = []
+
+    def fused(*args, **kw):
+        calls.append((args, kw))
+        return args[0].clone()
+
+    first, second = _mock_aiter(monkeypatch, fused)
+    x = torch.zeros(8, 3584, dtype=torch.bfloat16)
+    s1, s2 = [torch.zeros(64, dtype=torch.uint8) for _ in range(2)]
     valid = torch.tensor([8], dtype=torch.int32)
     weights, ids = reference["_routes"](8, {}, skewed=False)
     result = reference["run"](x, first, second, weights, ids, s1, s2, valid)
@@ -120,24 +127,40 @@ def test_atom_runtime_cases_and_fixed_defaults(tmp_path, monkeypatch):
         assert set(expected) <= set(cases.baseline.RUNTIME_LENGTHS)
 
 
-def test_merged_front_preserves_the_view_after_worker_copies():
+def test_eager_workspace_baseline_slices_the_worker_copy(monkeypatch):
+    # The timing worker loads workspace.baseline directly, bypassing eval.py.
+    task = tomllib.loads(SOURCE.with_name("task.toml").read_text())
+    module = SOURCE.parent / task["workspace"]["baseline"]
+    run = runpy.run_path(str(module))["run"]
+    first, second = _mock_aiter(monkeypatch, lambda x, *args, **kw: x)
+    args = (first, second, *range(5))
     front = runpy.run_path(str(SOURCE.with_name("front.py")))
-    x = torch.randn(11, 3584, dtype=torch.bfloat16)
+    x = torch.randn(2049, 3584, dtype=torch.bfloat16)
     other = torch.tensor([42])
     parent, token = front["with_front"]((x, other))
-    assert token is other and parent.shape == (11, 6016)
+    assert token is other and parent.shape == (2049, 6016)
     assert parent.is_contiguous() and torch.isfinite(parent).all()
     copy = parent.clone()
     copy[:, :2432] = float("nan")
-    view = front["latent"](copy)
+    view = run(copy, *args)
     assert view.stride() == (6016, 1) and view.storage_offset() == 2432
     assert torch.equal(view, x)
     normal = (torch.zeros(4096, 3584, dtype=torch.bfloat16), other)
     assert front["with_front"](normal) is normal
-    assert front["latent"](normal[0]) is normal[0]
-    for wrong in (x, parent.float(), parent[:, :-1], parent[::2]):
+    assert run(x, *args) is x
+    assert run(normal[0], *args) is normal[0]
+    for wrong in (
+        parent.float(),
+        parent[:, :-1].contiguous(),
+        parent[:2048],
+        parent[::2],
+        parent.unsqueeze(0),
+        torch.empty((4096, 6016), dtype=x.dtype, device="meta"),
+    ):
         with pytest.raises(ValueError, match="layout"):
-            front["latent"](wrong)
+            run(wrong, *args)
+    with pytest.raises(ValueError, match="weight layout"):
+        run(copy, first[:, :, :-1], *args[1:])
 
 
 def test_merged_suite_uses_the_same_input_contract_in_both_drivers(
@@ -152,11 +175,14 @@ def test_merged_suite_uses_the_same_input_contract_in_both_drivers(
     monkeypatch.syspath_prepend(str(tmp_path))
     cases = importlib.import_module("shard_front.atom_front")
 
+    first, second = _mock_aiter(monkeypatch, lambda x, *a, **kw: x.stride())
+
     def inputs(tokens, *_):
-        return (torch.ones(tokens, 3584, dtype=torch.bfloat16), *range(7))
+        x = torch.ones(tokens, 3584, dtype=torch.bfloat16)
+        return (x, first, second, *range(5))
 
     monkeypatch.setattr(cases.baseline, "inputs", inputs)
-    monkeypatch.setattr(cases.baseline, "run", lambda x, *args: x.stride())
+    assert cases.run is cases.baseline.run
     calls = cases.make_cases(cases, {})
     assert calls["focus"]() == (6016, 1)
     assert calls["guard"]() == (3584, 1)

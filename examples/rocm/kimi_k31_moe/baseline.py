@@ -8,6 +8,7 @@ from importlib.metadata import version
 import torch
 
 EXPERTS, HIDDEN, INTER, ROUTES = 896, 3584, 384, 16
+PREFIX = 1536 + EXPERTS  # TP8 shared gate/up and replicated router
 FIXED_LENGTHS = (8192, 16384)
 # Exercise all three capacities in both directions, including the two
 # original cases. Keep these shapes in task-owned code, outside the solution.
@@ -57,7 +58,26 @@ def inputs(tokens, seed, device):
     return x, w1, w2, weights, ids, s1, s2, valid
 
 
+def _latent(x):
+    # Native eager timing loads this module directly in a separate trusted
+    # worker. Keep the slice here so graph, eager and ATOM use the same K.
+    if x.ndim == 2 and x.dtype == torch.bfloat16 and x.is_contiguous():
+        if x.shape[1] == HIDDEN:
+            return x
+        if 2049 <= len(x) < 4096 and x.shape[1] == PREFIX + HIDDEN:
+            return x[:, PREFIX:]
+    raise ValueError("unexpected Kimi TP8 front layout")
+
+
 def run(x, w1, w2, weights, ids, s1, s2, valid):
+    x = _latent(x)
+    if w1.shape != (EXPERTS, 2 * INTER, HIDDEN // 2) or w2.shape != (
+        EXPERTS,
+        HIDDEN,
+        INTER // 2,
+    ):
+        raise ValueError("unexpected Kimi TP8 MXFP4 weight layout")
+
     from aiter import ActivationType, QuantType, dtypes
     from aiter.fused_moe import fused_moe
 

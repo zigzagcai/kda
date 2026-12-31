@@ -30,9 +30,6 @@ def main(argv=None):
         args = baseline["inputs"](entry["axes"]["tokens"], seed, device)
         return front["with_front"](args) if front else args
 
-    def run(x, *args):
-        return baseline["run"](front["latent"](x), *args)
-
     mode = ROOT / "mode.txt"
     lengths = baseline[
         "RUNTIME_LENGTHS"
@@ -52,7 +49,7 @@ def main(argv=None):
             for n in lengths
         ],
         make_inputs=make_inputs,
-        baseline_fn=run if front else baseline["run"],
+        baseline_fn=baseline["run"],
         input_names=("x", "w1", "w2", "weights", "ids", "s1", "s2", "valid"),
         atol=0.0,
         rtol=0.0,

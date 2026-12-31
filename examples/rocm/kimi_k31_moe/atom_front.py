@@ -7,9 +7,7 @@ import torch
 
 from . import baseline, front
 
-
-def run(x, w1, w2, weights, ids, s1, s2, valid):
-    return baseline.run(front.latent(x), w1, w2, weights, ids, s1, s2, valid)
+run = baseline.run
 
 
 def make_cases(module, target):
