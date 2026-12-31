@@ -202,7 +202,29 @@ def same(got, expected, label):
             raise ValueError(f"{label} differs at output {i}")
 
 
-def exercise(modules, shape, dev, index, seed, replays, *, timing_pattern="uniform"):
+def timing_pair(keys, shape, digest):
+    """Time distinct specializations only. Always check both outputs."""
+    if not keys or not all(keys.values()):
+        raise ValueError("missing compiled sort function")
+    # This reviewed count edit only changes the E % 4 == 0 branch. With
+    # E=385, FlyDSL 0.6.0 emits the same key for the unchanged scalar path.
+    # Treat this as a correctness control on both compilers, even when the
+    # source-based manager keys differ. Never score a shared launcher.
+    counts = "dynamic-fleet-counts"
+    if (
+        shape[1] == 9
+        and digest == REVIEWED_DYNAMIC[counts]
+        and set(keys) in ({"dynamic", counts}, {"dynamic", CANDIDATE})
+    ):
+        return False
+    if len(set(keys.values())) != len(keys):
+        raise ValueError("sorters did not use distinct compiled functions")
+    return True
+
+
+def exercise(
+    modules, shape, dev, index, seed, replays, *, timing_pattern="uniform", digest=None
+):
     original = stress(shape, seed, dev, timing_pattern)
     args = tuple(t.clone() for t in original)
     ref = cases.oracle(*original)
@@ -227,10 +249,7 @@ def exercise(modules, shape, dev, index, seed, replays, *, timing_pattern="unifo
         with torch.cuda.graph(graph, stream=torch.cuda.current_stream(dev)):
             outputs = mod.run(*args)
         graphs[name] = graph, outputs
-    if "aiter" not in modules and (
-        not all(keys.values()) or len(set(keys.values())) != len(modules)
-    ):
-        raise ValueError("sorters did not use distinct compiled functions")
+    timed = "aiter" in modules or timing_pair(keys, shape, digest)
 
     padded = {}
     for i, pattern in enumerate(
@@ -271,7 +290,7 @@ def exercise(modules, shape, dev, index, seed, replays, *, timing_pattern="unifo
     torch.cuda.current_stream(dev).wait_stream(side)
     arms = {name: mod.run for name, mod in modules.items()}
     raw, med = {}, {}
-    if len(arms) > 1:
+    if timed and len(arms) > 1:
         arms["repeat"] = next(iter(arms.values()))
         raw, med = _interleaved(arms, args, dev, index, seed % 2)
     same(args, original, "timed inputs")
@@ -282,6 +301,7 @@ def exercise(modules, shape, dev, index, seed, replays, *, timing_pattern="unifo
         "padded": padded,
         "samples_ms": raw,
         "median_ms": med,
+        **({} if timed else {"control": "unchanged-scalar-counts"}),
     }
 
 
@@ -371,6 +391,7 @@ def main():
                 seed,
                 opts.replays,
                 timing_pattern=opts.timing_pattern,
+                digest=digest,
             )
             rows.append(row)
             print(shape, row["median_ms"], flush=True)

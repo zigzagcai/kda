@@ -499,6 +499,29 @@ def test_fleet_dynamic_dispatch_covers_each_token_group_and_expert():
         assert sorted(padding) == list(range(groups))
 
 
+def test_scalar_count_control_cannot_be_scored(monkeypatch):
+    pytest.importorskip("torch")
+    monkeypatch.syspath_prepend(str(ROOT))
+    probe = runpy.run_path(str(ROOT / "bench_zty_sort.py"))
+    counts = "dynamic-fleet-counts"
+    digest = probe["REVIEWED_DYNAMIC"][counts]
+    compare = probe["timing_pair"]
+    for mode in (counts, probe["CANDIDATE"]):
+        identical = {"dynamic": "same", mode: "same"}
+        distinct = {**identical, mode: "other"}
+        assert not compare(identical, (2048, 9), digest)
+        assert not compare(distinct, (1, 9), digest)
+        assert compare(distinct, (16384, 16), digest)
+        with pytest.raises(ValueError, match="missing"):
+            compare({**identical, mode: ""}, (1, 9), digest)
+        with pytest.raises(ValueError, match="distinct"):
+            compare(identical, (2048, 16), digest)
+        with pytest.raises(ValueError, match="distinct"):
+            compare(identical, (1, 9), "a" * 64)
+    with pytest.raises(ValueError, match="distinct"):
+        compare({"serial": "k", counts: "k"}, (1, 9), digest)
+
+
 def test_candidate_replaces_only_pinned_dynamic_device(tmp_path, monkeypatch):
     pytest.importorskip("torch")
     monkeypatch.setattr(sys, "dont_write_bytecode", True)

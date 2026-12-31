@@ -387,3 +387,32 @@ With nine picks on the branch compiler, five of the 17 lengths in each
 distribution were slower. The lowest median was 0.991× at 33 tokens
 with uniform inputs. These ratios describe the isolated sort. Evaluate
 each model deployment separately.
+
+### Measure each edit separately
+
+Repeat the same command with both the directory name and `--mode` set
+to `dynamic-fleet-counts` or `dynamic-fleet-scatter`. Use a fresh
+`REPORT` for each run. Each column measures the **entire sort** against
+the same unmodified `dynamic` baseline. Each row uses 16,384 tokens,
+896 experts and 16 picks. The combined speedup comes from replaying
+the combined code.
+
+| FlyDSL | Routing | Count only | Scatter only | Both |
+| --- | --- | ---: | ---: | ---: |
+| `0.2.2+zty.c9e477e` | Uniform | 1.121× | 1.112× | 1.282× |
+| `0.2.2+zty.c9e477e` | Biased | 1.137× | 1.068× | 1.227× |
+| `0.6.0` | Uniform | 1.123× | 1.125× | 1.280× |
+| `0.6.0` | Biased | 1.134× | 1.066× | 1.231× |
+
+The count edit groups four experts at a time. The 385-expert path
+keeps the original scalar implementation. FlyDSL 0.6.0 gave both arms
+the same compiled key on this path. The first comparison stopped at
+that check. For this exact count bundle against `dynamic`, the new
+run checked all 272 cases and timed only the 136 with 896 experts.
+On both compilers the 136 scalar controls carry
+`"control": "unchanged-scalar-counts"` and empty `samples_ms` and
+`median_ms` objects. They contribute no speedup. All timed FlyDSL
+comparisons still require distinct compiled keys. Scatter alone
+reached 1.085× and 1.029× on the branch compiler at 16,384 tokens
+and nine picks (uniform and biased). Its lowest median across the
+17 lengths was 0.988×.
