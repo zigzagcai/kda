@@ -416,3 +416,72 @@ comparisons still require distinct compiled keys. Scatter alone
 reached 1.085× and 1.029× on the branch compiler at 16,384 tokens
 and nine picks (uniform and biased). Its lowest median across the
 17 lengths was 0.988×.
+
+## Port a gfx950 wait and retest the entire sort
+
+A later ATOM campaign produced a scatter kernel containing
+`fly_rocdl.s_waitcnt(lgkmcnt=0)`. All four serving workers compiled
+the package with 0.6.0. All four pinned zty workers rejected that
+keyword. The two releases accept the raw positional form
+`fly_rocdl.s_waitcnt(0xC07F)` on gfx950. The
+[pinned branch](https://github.com/zigzagcai/zty_FlyDSL/blob/c9e477e59005a72915c7d3b779761ee6c25bb489/kernels/flash_attn_fp8_gfx950.py#L672)
+uses this value for an LDS handoff. It leaves the vector memory and
+export counters at their maxima. Keep the workgroup barrier.
+
+For a trusted ATOM dynamic sort export containing **named** waits,
+obtain the original digest from `fleet export-sort` and choose a new
+directory. The [CPU converter](../examples/rocm/port_zty_sort.py)
+checks the package, license, host launcher and Python digest.
+It recognizes the supplied ROCDL import and literal counters in the
+three device bodies. It never imports the proposal. The encoding is
+specific to gfx950 in this workflow.
+
+```bash
+"$PY" "$DEMO/port_zty_sort.py" "$EXPORT" "$SORT/ported" \
+  --candidate-digest "$EXPORT_DIGEST" > "$SORT/port.json"
+digest=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["candidate_digest"])' "$SORT/port.json")
+```
+
+Review the diff. Give the new package its own correctness checks and
+timing samples. Run the following inside each isolated worker as in
+[the concurrent campaigns](#reproduce-the-concurrent-atom-campaigns).
+Use four indices per compiler and a fresh `REPORT` per worker.
+
+```bash
+pattern=uniform
+if (( INDEX % 2 )); then pattern=biased; fi
+PYTHONDONTWRITEBYTECODE=1 "$PY" "$DEMO/bench_zty_sort.py" "$SORT/ported" \
+  --mode dynamic-candidate --candidate-digest "$digest" \
+  --dynamic-base "$SORT/dynamic" --index "$INDEX" --seed-base 12263194 \
+  --sweep --timing-pattern "$pattern" --replays 40 --out "$REPORT"
+```
+
+One wait changed in the later campaign. The Python digest changed from
+`0b4e3eec778660f5aca915824350fe08fd0ea255a2235a1840571a4eadf501ec`
+to `0941be52b79ab75532fd547f1d66400575dd53dba4b5c3e75ffdae88af3764ea`.
+These identify experimental exports. The named `dynamic-fleet`
+export above is the earlier implementation. We also rebuilt the
+later counter with the earlier scatter, keeping the launcher and
+workspace fixed. That experiment used digest
+`a48176c40f860d8becf18c164825ed648b5da07ab13bbd48e4736654e29cdeb0`.
+
+The two independent sweeps used seed bases 12263194 and 19231527,
+with 40 and 48 replays respectively. Both variants passed 65,280
+and 78,336 input-changing graph checks per arm. Each sweep has
+68 groups per layout (17 lengths × two distributions × two
+compilers). We took the median of two device ratios per group,
+relative to the complete `dynamic` launcher.
+
+| Later count paired with | Picks | Slow groups in each sweep | Lowest graph speedup | Geometric mean over groups |
+| --- | ---: | ---: | ---: | ---: |
+| Ported scatter | 16 | 25 / 25 | 0.879× / 0.874× | 1.068× / 1.068× |
+| Earlier scatter | 16 | 0 / 0 | 1.022× / 1.025× | 1.126× / 1.126× |
+| Ported scatter | 9 | 26 / 26 | 0.915× / 0.920× | 1.013× / 1.012× |
+| Earlier scatter | 9 | 0 / 0 | 1.001× / 1.002× | 1.036× / 1.034× |
+
+The ported pair reached 1.301× for 16,384 tokens and 16 uniform
+picks on the branch compiler in the first sweep. Its short-input
+regression also appeared when we restored the earlier count alone.
+Retain the earlier scatter for a mixed-length evaluation. Results
+close to parity need repeated measurements. Only a fresh model
+challenge can establish an end-to-end gain.

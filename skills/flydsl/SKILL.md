@@ -36,6 +36,11 @@ MLIR bindings and tensor layouts. Work offline inside the supplied job.
   and cache keys stable when editing a profiled device body. Preserve
   compile-time constants and operand order. Never cache input pointers
   or results. If a named kernel changes, the profiler can lose the target.
+- When targeting both zty_dev_moe and 0.6.0 on gfx950, use a positional
+  ROCDL wait immediate. For example, `rocdl.s_waitcnt(0xC07F)` waits for
+  LGKM without draining vector memory. The branch compiler rejects the
+  newer `lgkmcnt=0` syntax. Keep the required workgroup barrier. Check
+  synchronization and correctness on each compiler before reporting timing.
 - When a single JIT launches several kernels, preserve every stage and
   their order. Check the workspace written by the selected kernel as
   well as the final outputs. Initialize padding deterministically before
