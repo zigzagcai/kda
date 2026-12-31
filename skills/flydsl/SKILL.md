@@ -95,6 +95,14 @@ projection reduces 16 preweighted rows of width 3584 in route order
 using an FP32 accumulator. It has no inverse scatter or extra multiply.
 Do not substitute the nine-route MXFP4 scatter for this operation.
 
+On the Kimi-K3.1-Pro TP8 merged front, a latent activation can have
+3584 columns and a leading stride of 6016. Check both sides of 4096
+tokens. AITER's pointer-only A16W4 GEMM1 assumes packed rows. Pack the
+view on the active stream or implement a stride-aware load. Pass the
+whole merged projection across process boundaries to preserve gaps
+through cloning. Include any packing in the timed interval and check
+against an independent reference reading the original view.
+
 For stable unmasked prefill sorting, check that each token selects distinct
 experts. The bitmask representation needs this invariant. It groups 32
 tokens per word and recovers the slot from the original IDs. Preserve the

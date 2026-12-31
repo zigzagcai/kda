@@ -118,3 +118,77 @@ def test_atom_runtime_cases_and_fixed_defaults(tmp_path, monkeypatch):
         calls = make(module, {})
         assert (calls["focus"](), calls["guard"]()) == expected
         assert set(expected) <= set(cases.baseline.RUNTIME_LENGTHS)
+
+
+def test_merged_front_preserves_the_view_after_worker_copies():
+    front = runpy.run_path(str(SOURCE.with_name("front.py")))
+    x = torch.randn(11, 3584, dtype=torch.bfloat16)
+    other = torch.tensor([42])
+    parent, token = front["with_front"]((x, other))
+    assert token is other and parent.shape == (11, 6016)
+    assert parent.is_contiguous() and torch.isfinite(parent).all()
+    copy = parent.clone()
+    copy[:, :2432] = float("nan")
+    view = front["latent"](copy)
+    assert view.stride() == (6016, 1) and view.storage_offset() == 2432
+    assert torch.equal(view, x)
+    normal = (torch.zeros(4096, 3584, dtype=torch.bfloat16), other)
+    assert front["with_front"](normal) is normal
+    assert front["latent"](normal[0]) is normal[0]
+    for wrong in (x, parent.float(), parent[:, :-1], parent[::2]):
+        with pytest.raises(ValueError, match="layout"):
+            front["latent"](wrong)
+
+
+def test_merged_suite_uses_the_same_input_contract_in_both_drivers(
+    tmp_path, monkeypatch
+):
+    from kda.harness import pipeline
+
+    pkg = tmp_path / "shard_front"
+    pkg.mkdir()
+    for name in ("baseline.py", "front.py", "atom_front.py"):
+        (pkg / name).write_bytes(SOURCE.with_name(name).read_bytes())
+    monkeypatch.syspath_prepend(str(tmp_path))
+    cases = importlib.import_module("shard_front.atom_front")
+
+    def inputs(tokens, *_):
+        return (torch.ones(tokens, 3584, dtype=torch.bfloat16), *range(7))
+
+    monkeypatch.setattr(cases.baseline, "inputs", inputs)
+    monkeypatch.setattr(cases.baseline, "run", lambda x, *args: x.stride())
+    calls = cases.make_cases(cases, {})
+    assert calls["focus"]() == (6016, 1)
+    assert calls["guard"]() == (3584, 1)
+    # Replace the GPU-only weight builder in the temporary benchmark.
+    (pkg / "baseline.py").write_text(
+        "from shard_front.baseline import RUNTIME_LENGTHS, inputs, run\n"
+    )
+    (pkg / "merged_front").touch()
+    monkeypatch.setattr(pipeline, "run_task", lambda **kw: kw)
+    evaluate = runpy.run_path(str(SOURCE.with_name("eval.py")))["main"]
+    monkeypatch.setitem(evaluate.__globals__, "ROOT", pkg)
+    result = evaluate([])
+    workloads = result["workloads"]
+    assert [w["id"] for w in workloads] == [
+        f"front-t{n}" for n in reference["RUNTIME_LENGTHS"]
+    ]
+    assert result["atol"] == result["rtol"] == 0
+    assert all(w["rebind_refresh"] == (1, 2, 4, 5, 6) for w in workloads)
+    for n, width, stride in ((4095, 6016, (6016, 1)), (4096, 3584, (3584, 1))):
+        entry = next(w for w in workloads if w["axes"]["tokens"] == n)
+        batch = result["make_inputs"](entry, "cpu")
+        assert batch[0].shape == (n, width)
+        assert result["baseline_fn"](*batch) == stride
+
+
+def test_merged_front_rejects_other_tasks(monkeypatch, capsys, tmp_path):
+    judge = SOURCE.parents[1] / "judge.py"
+    monkeypatch.setattr(
+        sys, "argv", [str(judge), str(tmp_path / "run"), "--merged-front"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(judge), run_name="__main__")
+    assert exc.value.code == 2
+    assert "--merged-front requires --task kimi_k31_moe" in capsys.readouterr().err
+    assert not (tmp_path / "run").exists()

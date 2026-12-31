@@ -19,14 +19,25 @@ def main(argv=None):
     os.environ["AITER_FLYDSL_AOT_WARM_UP"] = "0"
     os.environ["AITER_FLYDSL_AOT_WARM_UP_SHAPES"] = "0"
     baseline = runpy.run_path(str(ROOT / "baseline.py"))
+    front = (
+        runpy.run_path(str(ROOT / "front.py"))
+        if (ROOT / "merged_front").is_file()
+        else None
+    )
 
     def make_inputs(entry, device):
         seed = seed_for_entry("kimi_k31_moe", entry)
-        return baseline["inputs"](entry["axes"]["tokens"], seed, device)
+        args = baseline["inputs"](entry["axes"]["tokens"], seed, device)
+        return front["with_front"](args) if front else args
+
+    def run(x, *args):
+        return baseline["run"](front["latent"](x), *args)
 
     mode = ROOT / "mode.txt"
     lengths = baseline[
-        "RUNTIME_LENGTHS" if (ROOT / "runtime_lengths").is_file() else "FIXED_LENGTHS"
+        "RUNTIME_LENGTHS"
+        if front or (ROOT / "runtime_lengths").is_file()
+        else "FIXED_LENGTHS"
     ]
     return run_task(
         name="kimi_k31_moe",
@@ -34,14 +45,14 @@ def main(argv=None):
         workloads=[
             {
                 "suite": "official",
-                "id": f"t{n}",
+                "id": f"front-t{n}" if front else f"t{n}",
                 "axes": {"tokens": n},
                 "rebind_refresh": (1, 2, 4, 5, 6),
             }
             for n in lengths
         ],
         make_inputs=make_inputs,
-        baseline_fn=baseline["run"],
+        baseline_fn=run if front else baseline["run"],
         input_names=("x", "w1", "w2", "weights", "ids", "s1", "s2", "valid"),
         atol=0.0,
         rtol=0.0,

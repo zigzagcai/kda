@@ -11,6 +11,12 @@ Never round up the number of valid tokens to a tile boundary.
 
 * `x` contains `[T, 3584]` BF16 latent activations. The 896 routed experts
   have an intermediate dimension of 384 on this tensor parallel rank.
+  With `--merged-front`, rows below T = 4096 arrive as contiguous
+  `[T, 6016]` tensors. Only the last 3584 columns are latent activations.
+  Ignore the 1536 shared gate/up columns and 896 router columns. The
+  resulting view has stride (6016, 1). A launch that assumes packed rows
+  must first make that view contiguous. Keep the copy inside the timed
+  function and return only the latent output. Larger inputs are unchanged.
 * `weights` and `ids` are `[T, 16]` FP32 route probabilities and int32
   expert IDs. Each token selects 16 distinct experts in [0, 896). All
   routes are present. `valid` is a one-element int32 tensor
