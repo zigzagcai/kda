@@ -322,3 +322,14 @@ geometric mean of the per-length medians across 11 tested lengths.
 With 16 picks the lowest per-length median for the combined graph was
 1.045× in this range. With nine picks and biased routes the original
 `dynamic` remained faster. Use the combined export selectively.
+
+For a different baseline, the [native judge](#run-the-native-judge)
+uses the four-launch `serial` sort. The following geometric means
+cover both token counts and both expert layouts on the pinned branch
+compiler. The ATOM standalone check and its fresh-container replay
+also passed for each of the same two export digests.
+
+| Export | Graph over serial | Eager over serial |
+| --- | ---: | ---: |
+| `dynamic-scatter` | 1.984× | 2.223× |
+| `dynamic-combined` | 2.068× | 2.305× |
