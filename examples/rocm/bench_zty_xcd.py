@@ -29,6 +29,7 @@ BASELINE = "3ca07a244d1c697a2e17acaf9f246d8229a9c7b0c657867c5223d35bc2b226ce"
 XCD = "18530663c6da159f1e1ddac403f0155476653a7635ad949395a77e2b16335549"
 SKIP_PADDING = "b85d2c23b5bb3216e850669baf9d0c4247d4b75281e3bde6e5f53ee631daae0f"
 STOREMASK = "077e224652557c0e0a8249a58f9d3d7dfd1fac29e1f7f77550b8c585cad1b080"
+BM128_REVIEWED = "f8e6251d6867fbf6c27466d309def7bf7b9bda65f8b01ed7e3d4490fc0227ea4"
 
 
 def _verify(folder, expected):
@@ -41,21 +42,29 @@ def _verify(folder, expected):
         raise ValueError(f"expected the pinned export in {folder}")
 
 
-def _load(name, folder):
-    spec = importlib.util.spec_from_file_location(name, folder / MOE_MODULE)
+def _load(name, folder, source=MOE_MODULE):
+    spec = importlib.util.spec_from_file_location(name, folder / source)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
-def _implementations(baseline, solution, skip_padding=None, storemask=None):
+def _implementations(
+    baseline, solution, skip_padding=None, storemask=None, reviewed=None
+):
+    if reviewed is not None and storemask is None:
+        raise ValueError(
+            "compare --bm128-reviewed with its --bm128-storemask starting point"
+        )
     _verify(baseline, BASELINE)
     _verify(solution, XCD)
     if skip_padding is not None:
         _verify(skip_padding, SKIP_PADDING)
     if storemask is not None:
         _verify(storemask, STOREMASK)
+    if reviewed is not None:
+        _verify(reviewed, BM128_REVIEWED)
     # Load the most complete helper module first. The pointer export adds
     # _ptr_view_safe to the shared constants and _run_compiled.
     first = storemask or skip_padding or solution
@@ -73,6 +82,10 @@ def _implementations(baseline, solution, skip_padding=None, storemask=None):
         modules.update(skip_padding=candidate, xcd=_load("zty_xcd", solution))
     else:
         modules["xcd"] = candidate
+    if reviewed is not None:
+        modules["bm128_reviewed"] = _load(
+            "zty_bm128_reviewed", reviewed, STOREMASK_MODULE
+        )
     return modules
 
 
@@ -117,11 +130,11 @@ def _same(actual, expected):
 
 def _interleaved(functions, args, device, index, balanced):
     """Exercise each possible order equally often on the same inputs."""
-    if len(functions) not in (2, 3, 4):
-        raise ValueError("expected two to four implementations")
+    if not 2 <= len(functions) <= 5:
+        raise ValueError("expected two to five implementations")
     samples = {name: {"graph": [], "eager": []} for name in functions}
     permutations = tuple(itertools.permutations(functions))
-    trials = {2: 8, 3: 12, 4: 24}[len(functions)]
+    trials = {2: 8, 3: 12}.get(len(functions), len(permutations))
     for trial in range(trials):
         order = permutations[(index + trial + int(balanced)) % len(permutations)]
         modes = ["graph", "eager"]
@@ -151,6 +164,8 @@ def _interleaved(functions, args, device, index, balanced):
 
 
 def _selected(functions):
+    if "bm128_reviewed" in functions:
+        return "bm128_reviewed"
     if "storemask" in functions:
         return "storemask"
     return "skip_padding" if "skip_padding" in functions else "xcd"
@@ -170,7 +185,7 @@ def _timings(functions, args, device, index, balanced):
         "median_ms": medians,
         "speedup": ratios("baseline"),
     }
-    for other in ("xcd", "skip_padding"):
+    for other in ("xcd", "skip_padding", "storemask"):
         if other in functions and other != selected:
             result[f"speedup_over_{other}"] = ratios(other)
     return result
@@ -276,10 +291,17 @@ def main():
     parser.add_argument(
         "--bm128-storemask", type=Path, help="compare the pointer-based BM128 export"
     )
+    parser.add_argument(
+        "--bm128-reviewed",
+        type=Path,
+        help="compare the reviewed BM128 export with --bm128-storemask",
+    )
     parser.add_argument("--seed-base", type=int, default=95401)
     parser.add_argument("--index", type=int, default=0, choices=range(8))
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.bm128_reviewed and not args.bm128_storemask:
+        parser.error("--bm128-reviewed requires --bm128-storemask")
     if not rocm.enabled(torch) or torch.cuda.device_count() != 1:
         parser.error("select one allocated MI355X with ROCR_VISIBLE_DEVICES")
     props = torch.cuda.get_device_properties(0)
@@ -298,6 +320,7 @@ def main():
         args.solution.resolve(),
         args.skip_padding.resolve() if args.skip_padding else None,
         args.bm128_storemask.resolve() if args.bm128_storemask else None,
+        args.bm128_reviewed.resolve() if args.bm128_reviewed else None,
     )
     device = torch.device("cuda:0")
     results = []
@@ -328,6 +351,9 @@ def main():
         report["artifact_digest"] = STOREMASK
         if args.skip_padding:
             report["skip_padding"] = SKIP_PADDING
+    if args.bm128_reviewed:
+        report["artifact_digest"] = BM128_REVIEWED
+        report["storemask"] = STOREMASK
     with args.out.open("x") as stream:
         json.dump(report, stream, allow_nan=False, indent=2)
     for row in results:

@@ -19,6 +19,9 @@ SCATTER = "kimi_mxfp4_scatter_reduce_q_16384"
 FULL_MOE = "run_kimi_fp4_mxfp4_moe_16384_all_flydsl"
 MOE_MODULE = "kimi_fp4_moe_16384_opt_simplify.py"
 STOREMASK_MODULE = "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+BM128_REVIEWED_SHA256 = (
+    "f3252999690881a96844ef7f1b9635a1718a2c676b56162a0c46497a4ba4e3a4"
+)
 GEMM_MODULE = "kernels/fp4_gemm_4wave.py"
 GEMM_REVIEWED_SHA256 = (
     "90ad1d22d3cf8e1be260856885f6bd429c176a2daeaf9010762c184f5ad7e66b"
@@ -523,22 +526,27 @@ def export(
     xcd: bool = False,
     xcd_skip_padding: bool = False,
     bm128_storemask: bool = False,
+    bm128_reviewed: bool = False,
     bm16: str | None = None,
 ) -> None:
     if bm16 not in (None, "atomic", "ordered", "reviewed"):
         raise ValueError("expected atomic, ordered or reviewed BM16")
-    if sum((tuned, xcd, xcd_skip_padding, bm128_storemask, bool(bm16))) > 1:
+    if (
+        sum((tuned, xcd, xcd_skip_padding, bm128_storemask, bm128_reviewed, bool(bm16)))
+        > 1
+    ):
         raise ValueError("Choose one zty optimization")
     # Never import the checkout or execute its GPU selection or benchmark scripts.
-    files = STOREMASK_FILES if bm128_storemask else SOURCES
+    pointer = bm128_storemask or bm128_reviewed
+    files = STOREMASK_FILES if pointer else SOURCES
     blobs = _pinned(checkout, BM16_FILES if bm16 else files)
     shared = "kimi_fp4_moe_16384.py"
-    blobs[shared] = _helpers(blobs[shared], bm16=bool(bm16), pointers=bm128_storemask)
+    blobs[shared] = _helpers(blobs[shared], bm16=bool(bm16), pointers=pointer)
     if bm16:
         _bm16(blobs, bm16)
         _write(solution, blobs)
         return
-    module = STOREMASK_MODULE if bm128_storemask else MOE_MODULE
+    module = STOREMASK_MODULE if pointer else MOE_MODULE
     blobs[module] = _protect_lds(blobs[module])
     if tuned:
         blobs[MOE_MODULE] = _tune_gemm2(blobs[MOE_MODULE])
@@ -546,7 +554,11 @@ def export(
         blobs[MOE_MODULE] = _xcd_candidate(
             blobs[MOE_MODULE], skip_padding=xcd_skip_padding
         )
-    use_full = full_moe or tuned or xcd or xcd_skip_padding or bm128_storemask
+    if bm128_reviewed:
+        blobs[module] = _reviewed(
+            blobs[module], module, "zty_bm128_edits.json", BM128_REVIEWED_SHA256
+        )
+    use_full = full_moe or tuned or xcd or xcd_skip_padding or pointer
     entry = FULL_MOE if use_full else SCATTER
     blobs["kernel.py"] = (
         "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n"
@@ -662,6 +674,11 @@ def main(argv=None):
         help="export the branch's pointer-based BM128 MoE with masked GEMM2 output stores",
     )
     optimization.add_argument(
+        "--bm128-reviewed",
+        action="store_true",
+        help="replay the reviewed pointer-based BM128 design with triple-buffered GEMM1",
+    )
+    optimization.add_argument(
         "--bm16",
         choices=("ordered", "reviewed", "atomic"),
         help="small MoE at 4..128 tokens, ordered baseline, reviewed candidate or atomic diagnostic",
@@ -711,6 +728,7 @@ def main(argv=None):
             xcd=args.xcd,
             xcd_skip_padding=args.xcd_skip_padding,
             bm128_storemask=args.bm128_storemask,
+            bm128_reviewed=args.bm128_reviewed,
             bm16=args.bm16,
         )
     if args.moe_task is not None:

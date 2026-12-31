@@ -37,6 +37,8 @@ def test_xcd_check_rejects_stale_code_or_reused_jit_keys(xcd, tmp_path):
     (tmp_path / "kernel.py").write_text("raise AssertionError('should never import')")
     with pytest.raises(ValueError, match="pinned export"):
         xcd["_implementations"](tmp_path, tmp_path)
+    with pytest.raises(ValueError, match="--bm128-storemask"):
+        xcd["_implementations"](tmp_path, tmp_path, reviewed=tmp_path)
     module = SimpleNamespace(
         compile_kimi_mxfp4_gemm1_16384=lambda: SimpleNamespace(manager_key="a")
     )
@@ -56,6 +58,8 @@ def test_xcd_check_rejects_stale_code_or_reused_jit_keys(xcd, tmp_path):
         ({"skip_padding": 1.0}, 2, 1.0),
         ({"storemask": 4.0}, 2, 4.0),
         ({"storemask": 4.0, "skip_padding": 1.0}, 1, 4.0),
+        ({"storemask": 4.0, "bm128_reviewed": 1.5}, 1, 1.5),
+        ({"storemask": 4.0, "skip_padding": 1.0, "bm128_reviewed": 1.5}, 1, 1.5),
     ],
 )
 def test_xcd_rotates_all_orders_and_compares_to_each_control(
@@ -75,7 +79,7 @@ def test_xcd_rotates_all_orders_and_compares_to_each_control(
     result = xcd["_timings"](functions, (), "cpu", 5, True)
     for mode, graph in (("graph", True), ("eager", False)):
         assert result["speedup"][mode] == 3 / selected
-        for name in ("xcd", "skip_padding"):
+        for name in ("xcd", "skip_padding", "storemask"):
             key = f"speedup_over_{name}"
             if name in functions and functions[name] != selected:
                 assert result[key][mode] == functions[name] / selected

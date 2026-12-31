@@ -705,6 +705,49 @@ def test_zty_xcd_grid_covers_every_valid_tile_once():
         assert covered == tiles
 
 
+def test_zty_bm128_replays_every_edit_after_lds_protection(tmp_path, monkeypatch):
+    import json
+    import runpy
+
+    demo = ROOT / "examples/rocm"
+    script = runpy.run_path(str(demo / "export_zty.py"))
+    edits = json.loads((demo / "zty_bm128_edits.json").read_bytes())
+    module = script["STOREMASK_MODULE"]
+    assert len(edits) == 19 and all(e["path"] == module for e in edits)
+    before, after = (
+        b"\n".join(e[field].encode() for e in edits) for field in ("old", "new")
+    )
+    stage = b"            dma_x_tile_to_lds(next_a_tile, lds_x_slots[next_a_slot])"
+    raw = before.replace(script["_protect_lds"](stage), stage)
+    assert before != raw and b"Triple-buffered A" in after
+    export = script["export"]
+    for data, error in ((raw + raw, "staging sequence"), (raw, "module digest")):
+        monkeypatch.setitem(
+            export.__globals__,
+            "_pinned",
+            lambda *_, blob=data: {module: blob, "kimi_fp4_moe_16384.py": b""},
+        )
+        monkeypatch.setitem(export.__globals__, "_helpers", lambda *a, **kw: b"")
+        with pytest.raises(ValueError, match=error):
+            export(tmp_path, tmp_path / "bad", bm128_reviewed=True)
+    assert not (tmp_path / "bad").exists()
+    monkeypatch.setitem(
+        export.__globals__, "BM128_REVIEWED_SHA256", hashlib.sha256(after).hexdigest()
+    )
+    monkeypatch.setitem(
+        export.__globals__,
+        "_write",
+        lambda dest, blobs: dest.write_bytes(blobs[module]),
+    )
+    args = [str(tmp_path), str(tmp_path / "edited"), "--bm128-reviewed"]
+    with pytest.raises(SystemExit):
+        script["main"]([*args, "--bm128-storemask"])
+    with pytest.raises(ValueError, match="one zty optimization"):
+        export(tmp_path, tmp_path / "bad", bm128_reviewed=True, bm128_storemask=True)
+    script["main"](args)
+    assert (tmp_path / "edited").read_bytes() == after
+
+
 @pytest.mark.parametrize("option", ["--tuned", "--bm128-storemask"])
 def test_zty_atom_reference_is_independent_of_submission(tmp_path, monkeypatch, option):
     import runpy

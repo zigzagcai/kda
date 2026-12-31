@@ -187,18 +187,30 @@ XCD designs above were developed independently from `opt_simplify`.
 ```bash
 "$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/masked" --bm128-storemask \
   --atom-reference "$WORK/masked-cases"
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/bm128-reviewed" --bm128-reviewed
 for mode in cuda_graph eager; do
   "$PY" "$DEMO/judge.py" "$WORK/masked-$mode" --language flydsl --task kimi_moe \
     --mode "$mode" --zty-checkout "$ZTY" --solution "$WORK/masked"
+  "$PY" "$DEMO/judge.py" "$WORK/bm128-reviewed-$mode" --language flydsl --task kimi_moe \
+    --mode "$mode" --zty-checkout "$ZTY" --solution "$WORK/bm128-reviewed"
 done
 ```
+
+`--bm128-reviewed` rebuilds the synchronized pointer implementation first.
+It then applies [19 edits](../examples/rocm/zty_bm128_edits.json) from an
+ATOM kernel agent run and checks the SHA-256 of the resulting module.
+The first projection assigns tiles across eight XCDs, cycles through
+three LDS slots for A and computes the SiLU product before storing the
+intermediate. A slot is reused only after the previous iteration's barrier.
+The second projection uses 512 persistent workgroups and 128-column tiles.
+The route sort uses 128 workgroups and a parallel expert scan.
 
 The [exporter](../examples/rocm/export_zty.py) reads a fixed list of Git
 blobs, including the original license, and checks each SHA-256 before
 editing the source. It extracts the five constants and
 the execution helper required from the sibling mixed AITER implementation.
 It does not import the checkout, run the branch's benchmark scripts, choose
-GPUs or clear caches. The exported GEMM1 adds a workgroup barrier before
+GPUs or clear caches. The two-slot GEMM1 adds a workgroup barrier before
 the next DMA into an A slot. On two MI355X GPUs the original code differed
 from eager results on 32 of 60 graph replays. Draining memory operations
 within a wave was insufficient. With the barrier, all 60 replays matched.
@@ -209,8 +221,8 @@ The source checkout stays unchanged.
 Use `--atom-reference` to export a reference package from the same pinned
 Git objects as the native judge. This option selects full MoE by default.
 For small batches, see the [ordered BM16 example](zty-bm16.md).
-The 16,384-token export also accepts `--tuned`, `--xcd`, `--xcd-skip-padding`
-or `--bm128-storemask`.
+The 16,384-token export also accepts `--tuned`, `--xcd`, `--xcd-skip-padding`,
+`--bm128-storemask` or `--bm128-reviewed`.
 Choose two new, disjoint directories. Only the reference uses rewritten
 package-relative imports. This keeps helpers separate when both copies run
 in one Python process. The candidate has the same digest as a regular KDA
@@ -330,6 +342,15 @@ fresh output directories. With the pointer implementation present the
 probe captures it for the replay checks, verifies the other implementations
 in eager mode and reports each control's time divided by the pointer
 implementation's time. Each timing mode uses all 24 execution orders once.
+
+To include the reviewed BM128 design, keep all four mounts and add
+`-v "$WORK/bm128-reviewed:/reviewed:ro"`. Use
+`--skip-padding /skip --bm128-storemask /masked --bm128-reviewed /reviewed --seed-base 918647`.
+Repeat with `--seed-base 4218493`. Each timing mode uses all 120 orders.
+The captured graph now exercises the reviewed design. The probe requires
+its starting point and checks distinct JIT cache keys for the three
+modified kernels. `speedup_over_storemask` divides the starting point's
+time by the reviewed time. `speedup` uses the synchronized baseline.
 
 ## Judge the Kimi-K3.1-Pro expert shard
 
@@ -781,6 +802,41 @@ and scale bytes all matched the synchronized implementation bitwise.
 The pointer export was slower in every timed case. Its solution digest is
 `077e224652557c0e0a8249a58f9d3d7dfd1fac29e1f7f77550b8c585cad1b080`.
 These results apply to the branch's 385-expert problem.
+
+### Reviewed BM128 from the ATOM kernel agent
+
+ATOM provided the pointer export as the initial solution and the
+synchronized `opt_simplify` export as the baseline. All eight submissions
+passed the two ATOM cases. The seventh was selected. Replaying its edits
+in a separate review and rebuilding with `--bm128-reviewed` both produced
+`f8e6251d6867fbf6c27466d309def7bf7b9bda65f8b01ed7e3d4490fc0227ea4`.
+In the independent native KDA judge, the geometric mean speedup over
+the synchronized baseline across the two routing distributions was
+1.1155× on HIP graph replay and 1.1202× in eager mode.
+
+We repeated the five-way comparison on eight MI355X GPUs using seeds
+918647–918662 and 4218493–4218508. Each of the 32 cases used 120 rounds
+per mode and implementation, four warmups and 21 timed samples per round.
+Each time is the median of per-case times. Each speedup is the median of
+the 32 within-case baseline-to-candidate ratios.
+
+| Full MoE, 16,384 tokens | Graph, ms | Graph speedup | Eager, ms | Eager speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Synchronized baseline | 1.8894 | 1.000× | 1.8774 | 1.000× |
+| `--bm128-storemask` | 1.9524 | 0.968× | 1.9408 | 0.968× |
+| `--bm128-reviewed` | 1.6866 | 1.120× | 1.6673 | 1.125× |
+| `--xcd` | 1.6785 | 1.127× | 1.6531 | 1.136× |
+| `--xcd-skip-padding` | 1.6626 | 1.137× | 1.6406 | 1.145× |
+
+The reviewed design beat its pointer starting point in all 32 cases
+with median ratios of 1.1573× on graph replay and 1.1637× in eager mode.
+`--xcd-skip-padding` was faster in every case in both modes.
+The 128 PyTorch comparisons covered 2,097,152 rows, with minimum cosine
+similarity above 0.99999963 and maximum relative L2 error below 0.000851.
+Inputs, expert weights and scales were changed and restored during replay.
+The reviewed outputs matched the synchronized baseline bitwise, including
+at 1,152 and 1,533 blocks. These are synthetic 385-expert results. Use
+the separate 896-expert task below for the Kimi-K3.1-Pro layout.
 
 ### Kimi-K3.1-Pro A16W4 routed shard
 

@@ -1,0 +1,97 @@
+[
+  {
+    "new": "    num_n_blocks = MODEL_DIM // tile_n\n    persistent_ctas = 512",
+    "old": "    num_n_blocks = MODEL_DIM // tile_n\n    persistent_ctas = 256",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "    tile_n = 128\n    tile_k = 256\n    total_threads = 256\n    max_sorted = mxfp4_max_sorted_16384()\n    num_m_blocks = max_sorted // tile_m\n    num_n_blocks = MODEL_DIM // tile_n",
+    "old": "    tile_n = 256\n    tile_k = 256\n    total_threads = 256\n    max_sorted = mxfp4_max_sorted_16384()\n    num_m_blocks = max_sorted // tile_m\n    num_n_blocks = MODEL_DIM // tile_n",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "                    cshuffle_nlane=16,",
+    "old": "                    cshuffle_nlane=32,",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "    num_n_blocks = (2 * INTER_DIM) // tile_n\n    _xcd_full = (num_n_blocks * num_m_blocks) // 256 * 256\n",
+    "old": "    num_n_blocks = (2 * INTER_DIM) // tile_n\n",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "        tx = gpu.thread_id(\"x\")\n        by_hw = gpu.block_id(\"x\")\n        bx_hw = gpu.block_id(\"y\")\n        # Group 8 consecutive M blocks (all N blocks) per XCD so A rows and\n        # expert weights are shared within one L2.\n        lin_i32 = arith.index_cast(i32, bx_hw * arith.constant(num_n_blocks, index=True) + by_hw)\n        xcd_i32 = lin_i32 & arith.constant(7, type=i32)\n        seq_i32 = lin_i32 >> arith.constant(3, type=i32)\n        remap_i32 = (\n            (((seq_i32 >> arith.constant(5, type=i32)) << arith.constant(3, type=i32)) + xcd_i32)\n            << arith.constant(5, type=i32)\n        ) + (seq_i32 & arith.constant(31, type=i32))\n        logical_i32 = arith.select(\n            arith.cmpi(CmpIPredicate.ult, lin_i32, arith.constant(_xcd_full, type=i32)),\n            remap_i32,\n            lin_i32,\n        )\n        bx = arith.index_cast(ir.IndexType.get(), logical_i32 // arith.constant(num_n_blocks, type=i32))\n        by = arith.index_cast(ir.IndexType.get(), logical_i32 % arith.constant(num_n_blocks, type=i32))\n        bx_m = bx * arith.constant(tile_m, index=True)",
+    "old": "        tx = gpu.thread_id(\"x\")\n        by = gpu.block_id(\"x\")\n        bx = gpu.block_id(\"y\")\n        bx_m = bx * arith.constant(tile_m, index=True)",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "            # The scale DMA is older than A0/A1, so the vmcnt wait and barrier\n            # below also cover it before load_a_scale_tile(0).\n            dma_a_scales_to_lds()\n\n            dma_x_tile_to_lds(0, lds_x_slots[0])",
+    "old": "            dma_a_scales_to_lds()\n            rocdl.s_waitcnt(0)\n            gpu.barrier()\n\n            dma_x_tile_to_lds(0, lds_x_slots[0])",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "    _x_slots_bytes = 3 * _single_x_bytes\n    _lds_scale_bytes = (tile_m // 32) * num_k_tiles * 256\n    _kloop_lds_bytes = _x_slots_bytes + _lds_scale_bytes\n    _acc_stride = tile_n // 2 + 4\n    _lds_acc_bytes = tile_m * _acc_stride * 4",
+    "old": "    _x_slots_bytes = 2 * _single_x_bytes\n    _lds_scale_bytes = (tile_m // 32) * num_k_tiles * 256\n    _kloop_lds_bytes = _x_slots_bytes + _lds_scale_bytes\n    _lds_acc_bytes = tile_m * tile_n * 4",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "        lds_x2 = SmemPtr(base_ptr, lds_offset + 2 * _single_x_bytes, T.f8, shape=(_single_x_bytes,)).get()\n        lds_x_slots = [lds_x0, lds_x1, lds_x2]\n        lds_scale_i8",
+    "old": "        lds_x_slots = [lds_x0, lds_x1]\n        lds_scale_i8",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "        lds_acc = SmemPtr(base_ptr, lds_offset, T.f32, shape=(tile_m * _acc_stride,)).get()",
+    "old": "        lds_acc = SmemPtr(base_ptr, lds_offset, T.f32, shape=(tile_m * tile_n,)).get()",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "            # Triple-buffered A: the next slot was last read in the previous\n            # iteration, which every wave finished before the loop-end barrier.\n            dma_x_tile_to_lds(next_a_tile, lds_x_slots[next_a_slot])",
+    "old": "            # KDA modification: finish all waves' LDS reads before slot reuse.\n            gpu.barrier()\n            dma_x_tile_to_lds(next_a_tile, lds_x_slots[next_a_slot])",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "                curr_slot = k_tile % 3\n                curr_b_slot = k_tile % 2\n                next_slot = (k_tile + 2) % 3",
+    "old": "                curr_slot = k_tile % 2\n                curr_b_slot = k_tile % 2\n                next_slot = k_tile % 2",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "            c_acc_stride = arith.constant(_acc_stride, index=True)\n\n            def _silu_mul_pre(g, u):\n                t = g * neg_log2e\n                emu = llvm.call_intrinsic(f32, \"llvm.amdgcn.exp2.f32\", [t], [], [])\n                den = c1_f32 + emu\n                sig = llvm.call_intrinsic(f32, \"llvm.amdgcn.rcp.f32\", [den], [], [])\n                return g * sig * u\n\n            for mi in range_constexpr(m_repeat):\n                row_base = arith.constant(mi * 16, index=True) + lane_div_16 * arith.constant(4, index=True)\n                for j_local in range_constexpr(num_acc_n // 2):\n                    col_local = (\n                        wave_id * arith.constant(32, index=True)\n                        + arith.constant(j_local * 16, index=True)\n                        + lane_mod_16\n                    )\n                    for v_i in range_constexpr(4):\n                        row = row_base + arith.constant(v_i, index=True)\n                        g_val = ArithValue(\n                            vector.extract(acc[mi * num_acc_n + 2 * j_local], static_position=[v_i], dynamic_position=[])\n                        )\n                        u_val = ArithValue(\n                            vector.extract(acc[mi * num_acc_n + 2 * j_local + 1], static_position=[v_i], dynamic_position=[])\n                        )\n                        res_pre = _silu_mul_pre(g_val, u_val)\n                        vector.store(\n                            vector.from_elements(T.vec(1, f32), [arith._to_raw(res_pre)]),\n                            lds_acc,\n                            [row * c_acc_stride + col_local],\n                            alignment=4,\n                        )\n",
+    "old": "            for mi in range_constexpr(m_repeat):\n                row_base = arith.constant(mi * 16, index=True) + lane_div_16 * arith.constant(4, index=True)\n                for j in range_constexpr(num_acc_n):\n                    j_local = j // 2\n                    col_local = (\n                        wave_id * arith.constant(32, index=True)\n                        + arith.constant(j_local * 16, index=True)\n                        + lane_mod_16\n                    )\n                    if const_expr(j % 2 == 1):\n                        col_local = col_local + arith.constant(128, index=True)\n                    for v_i in range_constexpr(4):\n                        row = row_base + arith.constant(v_i, index=True)\n                        val = vector.extract(acc[mi * num_acc_n + j], static_position=[v_i], dynamic_position=[])\n                        vector.store(\n                            vector.from_elements(T.vec(1, f32), [val]),\n                            lds_acc,\n                            [row * arith.constant(tile_n, index=True) + col_local],\n                            alignment=4,\n                        )\n",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "                res_base = row_local * c_acc_stride + n_lane * arith.constant(8, index=True)\n                res_vecs = [\n                    vector.load_op(T.vec(4, f32), lds_acc, [res_base]),\n                    vector.load_op(T.vec(4, f32), lds_acc, [res_base + arith.constant(4, index=True)]),\n                ]\n                for e in range_constexpr(8):\n                    res = ArithValue(\n                        vector.extract(res_vecs[e // 4], static_position=[e % 4], dynamic_position=[])\n                    )\n                    result_vals.append(res)",
+    "old": "                for e in range_constexpr(8):\n                    col_in_grp = kk * arith.constant(8, index=True) + arith.constant(e, index=True)\n                    gate_col = wave_grp * arith.constant(32, index=True) + col_in_grp\n                    up_col = gate_col + arith.constant(128, index=True)\n                    gate_v = vector.extract(\n                        vector.load_op(T.vec(1, f32), lds_acc, [row_local * arith.constant(tile_n, index=True) + gate_col]),\n                        static_position=[0],\n                        dynamic_position=[],\n                    )\n                    up_v = vector.extract(\n                        vector.load_op(T.vec(1, f32), lds_acc, [row_local * arith.constant(tile_n, index=True) + up_col]),\n                        static_position=[0],\n                        dynamic_position=[],\n                    )\n                    res = _silu_mul(gate_v, up_v)\n                    result_vals.append(res)",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "            work_i32 = arith.index_cast(i32, work)\n",
+    "old": "            work_i32 = arith.index_cast(i32, work)\n            buffer_ops.buffer_store(c0_i32, out_rsrc, work_i32)\n",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "            _if_inv = scf.IfOp(arith.cmpi(CmpIPredicate.sge, chunk, actual_n_chunks))\n            with ir.InsertionPoint(_if_inv.then_block):\n                buffer_ops.buffer_store(c0_i32, out_rsrc, work_i32)\n                scf.YieldOp([])\n            valid_chunk = arith.cmpi(CmpIPredicate.slt, chunk, actual_n_chunks)\n",
+    "old": "            valid_chunk = arith.cmpi(CmpIPredicate.slt, chunk, actual_n_chunks)\n",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "                packed = c0_i32\n                k_shift = k_lane_v << arith.constant(3, type=i32)\n                c255_i32 = arith.constant(255, type=i32)\n                for im_a in range_constexpr(mn_pack):\n                    dw_idx = (\n                        tok_ids[im_a] * arith.constant(a_scale_cols // 4, type=i32)\n                        + ku * arith.constant(k_pack, type=i32)\n                    )\n                    w2 = buffer_ops.buffer_load(scale_rsrc, dw_idx, vec_width=2, dtype=i32, cache_modifier=4)\n                    for ikxdl in range_constexpr(k_pack):\n                        w = ArithValue(vector.extract(w2, static_position=[ikxdl], dynamic_position=[]))\n                        b_i32 = (w >> k_shift) & c255_i32\n                        packed = packed | (b_i32 << arith.constant((ikxdl * mn_pack + im_a) * 8, type=i32))",
+    "old": "                packed = c0_i32\n                for ikxdl in range_constexpr(k_pack):\n                    for im_a in range_constexpr(mn_pack):\n                        k_idx = (\n                            ku * arith.constant(k_pack * 4, type=i32)\n                            + arith.constant(ikxdl * 4, type=i32)\n                            + k_lane_v\n                        )\n                        scale_idx = tok_ids[im_a] * arith.constant(a_scale_cols, type=i32) + k_idx\n                        b = buffer_ops.buffer_load(scale_rsrc, scale_idx, vec_width=1, dtype=i8, cache_modifier=4)\n                        b_i32 = ArithValue(b).extui(i32)\n                        packed = packed | (b_i32 << arith.constant((ikxdl * mn_pack + im_a) * 8, type=i32))",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "    sort_ctas = 128\n",
+    "old": "    sort_ctas = 16\n",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "    block_offsets = torch.empty((EXPERTS * 128,), device=device, dtype=torch.int32)",
+    "old": "    block_offsets = torch.empty((EXPERTS * 16,), device=device, dtype=torch.int32)",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  },
+  {
+    "new": "        _if_scan = scf.IfOp(e_valid)\n        with ir.InsertionPoint(_if_scan.then_block):\n            excl = c0_i32\n            for e_c in range_constexpr(EXPERTS):\n                pe = ArithValue(memref.load(padded_count, [arith.index(e_c)]))\n                take = arith.cmpi(CmpIPredicate.slt, arith.constant(e_c, type=i32), tx_i32)\n                excl = excl + ArithValue(arith.select(take, pe, c0_i32))\n            memref.store(arith._to_raw(excl), expert_starts, [tx])\n            _if_last = scf.IfOp(\n                arith.cmpi(CmpIPredicate.eq, tx_i32, arith.constant(EXPERTS - 1, type=i32))\n            )\n            with ir.InsertionPoint(_if_last.then_block):\n                own = ArithValue(memref.load(padded_count, [tx]))\n                total_all = excl + own\n                memref.store(arith._to_raw(total_all), expert_starts, [arith.index(EXPERTS)])\n                _global_store_i32(cumsum_ptr, c0_i32, total_all)\n                scf.YieldOp([])\n            scf.YieldOp([])\n        gpu.barrier()",
+    "old": "        _if_t0 = scf.IfOp(arith.cmpi(CmpIPredicate.eq, tx_i32, c0_i32))\n        with ir.InsertionPoint(_if_t0.then_block):\n            scan = scf.ForOp(\n                arith.index(0),\n                arith.index(EXPERTS),\n                arith.index(1),\n                [arith._to_raw(c0_i32)],\n            )\n            with ir.InsertionPoint(scan.body):\n                e = scan.induction_variable\n                acc_iter = ArithValue(scan.inner_iter_args[0])\n                padded = ArithValue(memref.load(padded_count, [e]))\n                memref.store(arith._to_raw(acc_iter), expert_starts, [e])\n                next_acc = acc_iter + padded\n                scf.YieldOp([arith._to_raw(next_acc)])\n\n            acc = ArithValue(scan.results[0])\n            memref.store(arith._to_raw(acc), expert_starts, [arith.index(EXPERTS)])\n            _global_store_i32(cumsum_ptr, c0_i32, acc)\n            scf.YieldOp([])\n        gpu.barrier()",
+    "path": "kimi_fp4_moe_16384_opt_bm128_storemask.py"
+  }
+]
