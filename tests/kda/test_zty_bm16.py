@@ -73,6 +73,10 @@ def run_kimi_fp4_mxfp4_moe_small_bm16_flydsl_sort_aiter_gemm(): pass
         return blobs.get(name, b"")
 
     monkeypatch.setattr(subprocess, "check_output", read)
+    for name in EXPORT["BM16_FILES"]:
+        monkeypatch.setitem(
+            EXPORT["BM16_FILES"], name, hashlib.sha256(blobs.get(name, b"")).hexdigest()
+        )
     return blobs
 
 
@@ -115,6 +119,7 @@ def test_bm16_atomic_and_ordered_export(tmp_path, pinned):
         ["--bm16", "ordered", "--moe-task", "kimi_moe"],
         ["--bm16", "ordered", "--tuned"],
         ["--bm16", "ordered", "--xcd"],
+        ["--bm16", "ordered", "--bm128-storemask"],
     ],
 )
 def test_reject_incompatible_bm16_mode_before_writing(tmp_path, args):
@@ -123,8 +128,13 @@ def test_reject_incompatible_bm16_mode_before_writing(tmp_path, args):
     assert not list(tmp_path.iterdir())
 
 
-def test_reject_changed_atomic_epilogue(tmp_path, pinned):
+def test_reject_changed_atomic_epilogue(tmp_path, pinned, monkeypatch):
     pinned[MODULE] = pinned[MODULE].replace(b"llvm.AtomicRMWOp", b"changed")
+    with pytest.raises(ValueError, match="unexpected zty_dev_moe blob"):
+        EXPORT["export"](tmp_path, tmp_path / "untrusted", bm16="ordered")
+    monkeypatch.setitem(
+        EXPORT["BM16_FILES"], MODULE, hashlib.sha256(pinned[MODULE]).hexdigest()
+    )
     with pytest.raises(ValueError, match="BM16 section"):
         EXPORT["export"](tmp_path, tmp_path / "untrusted", bm16="ordered")
     assert not (tmp_path / "untrusted").exists()
@@ -137,6 +147,9 @@ def test_reviewed_bm16_only_patches_the_candidate(tmp_path, pinned, monkeypatch)
     # The digest of this fixture must be refused until explicitly selected.
     old, new = ("\n".join(e[k] for e in edits).encode() for k in ("old", "new"))
     pinned[MODULE] = b"fixture = r'''\n" + old + b"\n'''\n" + pinned[MODULE]
+    monkeypatch.setitem(
+        EXPORT["BM16_FILES"], MODULE, hashlib.sha256(pinned[MODULE]).hexdigest()
+    )
     output = tmp_path / "candidate"
     task = tmp_path / "kimi_bm16"
     argv = ["src", str(output), "--bm16", "reviewed", "--moe-task", str(task)]

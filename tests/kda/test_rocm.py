@@ -3,6 +3,7 @@
 
 """CPU-only checks for AMD admission, timing and KDA result provenance."""
 
+import hashlib
 import os
 import tomllib
 from pathlib import Path
@@ -488,6 +489,14 @@ def test_reduction_reuses_code_with_fresh_pointers_and_streams(monkeypatch):
     ]
 
 
+def _pin_moe_fixture(script, root, read, group="SOURCES"):
+    # These tests operate on miniature Git objects with the same interface.
+    for path in script[group]:
+        key = f"{script['REVISION']}:{path}"
+        data = read(["git", "-C", str(root), "cat-file", "blob", key])
+        script[group][path] = hashlib.sha256(data).hexdigest()
+
+
 def test_zty_export_binds_the_commit_and_skips_benchmark_scripts(tmp_path, monkeypatch):
     import runpy
     import subprocess
@@ -514,6 +523,8 @@ def test_zty_export_binds_the_commit_and_skips_benchmark_scripts(tmp_path, monke
             )
         return f"# {name}\n".encode()
 
+    _pin_moe_fixture(script, tmp_path, read)
+    calls.clear()
     monkeypatch.setattr(subprocess, "check_output", read)
     solution = tmp_path / "prepared"
     script["export"](tmp_path, solution)
@@ -579,6 +590,7 @@ def test_zty_tuned_changes_only_the_submitted_down_projection(tmp_path, monkeypa
             )
         return b""
 
+    _pin_moe_fixture(script, tmp_path, read)
     monkeypatch.setattr(subprocess, "check_output", read)
     solution = tmp_path / "candidate"
     task = tmp_path / "kimi_moe"
@@ -612,7 +624,6 @@ def test_zty_tuned_changes_only_the_submitted_down_projection(tmp_path, monkeypa
 
 @pytest.mark.parametrize("skip_padding", [False, True])
 def test_zty_xcd_replays_only_reviewed_edits(tmp_path, monkeypatch, skip_padding):
-    import hashlib
     import json
     import runpy
     import subprocess
@@ -653,6 +664,7 @@ def test_zty_xcd_replays_only_reviewed_edits(tmp_path, monkeypatch, skip_padding
             )
         return b""
 
+    _pin_moe_fixture(script, tmp_path, read)
     monkeypatch.setattr(subprocess, "check_output", read)
     task, solution = tmp_path / "kimi_moe", tmp_path / "solution"
     args = [
@@ -693,7 +705,8 @@ def test_zty_xcd_grid_covers_every_valid_tile_once():
         assert covered == tiles
 
 
-def test_zty_atom_reference_is_independent_of_submission(tmp_path, monkeypatch):
+@pytest.mark.parametrize("option", ["--tuned", "--bm128-storemask"])
+def test_zty_atom_reference_is_independent_of_submission(tmp_path, monkeypatch, option):
     import runpy
     import subprocess
 
@@ -718,6 +731,16 @@ def test_zty_atom_reference_is_independent_of_submission(tmp_path, monkeypatch):
         "kernels/layout_utils.py": b"from kernels.kernels_common import x\n",
         "LICENSE": b"preserve this notice",
     }
+    pointer = option == "--bm128-storemask"
+    shared = "kimi_fp4_moe_16384.py"
+    submitted = script["STOREMASK_MODULE"] if pointer else module
+    if pointer:
+        blobs[submitted] = blobs[module].replace(b"TOKEN", b"_ptr_view_safe")
+        blobs[shared] += (
+            b"_DLPACK_SAFE = (torch.uint8,)\n"
+            b"def _view_safe(t): return t\n"
+            b"def _ptr_view_safe(t): return flyc.from_c_void_p(fx.Uint8, t.data_ptr())\n"
+        )
     reads = []
 
     def read(cmd):
@@ -726,28 +749,46 @@ def test_zty_atom_reference_is_independent_of_submission(tmp_path, monkeypatch):
         reads.append(name)
         return blobs.get(name, b"")
 
+    _pin_moe_fixture(script, tmp_path, read)
+    group = "STOREMASK_FILES" if pointer else "SOURCES"
+    if pointer:
+        _pin_moe_fixture(script, tmp_path, read, group)
+    reads.clear()
     monkeypatch.setattr(subprocess, "check_output", read)
     solution, baseline = tmp_path / "solution", tmp_path / "baseline"
     main = script["main"]
-    args = [str(tmp_path), str(solution), "--tuned", "--atom-reference"]
+    args = [str(tmp_path), str(solution), option, "--atom-reference"]
     for path in (tmp_path, solution, solution / "cases"):
         with pytest.raises(SystemExit):
             main([*args, str(path)])
     assert not reads and not solution.exists()
     main([*args, str(baseline)])
-    assert reads == list(script["SOURCES"]) * 2
+    assert reads == [*script[group], *script["SOURCES"]]
     assert "from .atom_cases import make_cases" in (baseline / "kernel.py").read_text()
     assert (baseline / "oracle.py").is_file() and not (solution / "oracle.py").exists()
     assert "from ..kernels." in (baseline / "kernels/layout_utils.py").read_text()
     assert "from .kimi_fp4" in (baseline / module).read_text()
     assert "from .kernels." in (baseline / module).read_text()
-    assert "from kernels." in (solution / module).read_text()
-    assert "tile_n = 128" in (solution / module).read_text()
+    assert "from kernels." in (solution / submitted).read_text()
+    assert "from_c_void_p" not in (baseline / shared).read_text()
+    if pointer:
+        assert not (solution / module).exists() and not (baseline / submitted).exists()
+        assert "flyc.from_c_void_p" in (solution / shared).read_text()
+        assert Path(submitted).stem in (solution / "kernel.py").read_text()
+        task = tmp_path / "kimi_moe"
+        main([str(tmp_path), str(tmp_path / "second"), option, "--task", str(task)])
+        assert not (task / "baseline" / submitted).exists()
+        assert (task / "baseline" / module).is_file()
+    else:
+        assert "tile_n = 128" in (solution / module).read_text()
     assert "tile_n = 256" in (baseline / module).read_text()
-    for root in (baseline, solution):
-        assert "gpu.barrier()" in (root / module).read_text()
+    for root, src in ((baseline, module), (solution, submitted)):
+        assert "gpu.barrier()" in (root / src).read_text()
         assert (root / "LICENSE").read_bytes() == blobs["LICENSE"]
         assert script["FULL_MOE"] in (root / "kernel.py").read_text()
     with pytest.raises(SystemExit):
         main([*args, str(tmp_path / "other")])
+    blobs[submitted] += b"# changed\n"
+    with pytest.raises(ValueError, match="unexpected zty_dev_moe blob"):
+        main([str(tmp_path), str(tmp_path / "other"), option])
     assert not (tmp_path / "other").exists()

@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent
 SCATTER = "kimi_mxfp4_scatter_reduce_q_16384"
 FULL_MOE = "run_kimi_fp4_mxfp4_moe_16384_all_flydsl"
 MOE_MODULE = "kimi_fp4_moe_16384_opt_simplify.py"
+STOREMASK_MODULE = "kimi_fp4_moe_16384_opt_bm128_storemask.py"
 GEMM_MODULE = "kernels/fp4_gemm_4wave.py"
 GEMM_REVIEWED_SHA256 = (
     "90ad1d22d3cf8e1be260856885f6bd429c176a2daeaf9010762c184f5ad7e66b"
@@ -47,19 +48,31 @@ XCD_MODULE_SHA256 = "c6a71df67bbc5fdf16225791d8d3b6ec4c34e9ccf76f8300ed488867d2a
 SKIP_PADDING_MODULE_SHA256 = (
     "e621e8a95fd6d4b196aaf0b74056f8c2a3f25c1e56f7a401dbff5ca58ddc77ba"
 )
-SOURCES = (
-    "LICENSE",
-    "kimi_fp4_moe_16384.py",
-    MOE_MODULE,
-    "kernels/__init__.py",
-    "kernels/kernels_common.py",
-    "kernels/layout_utils.py",
-    "kernels/mfma_epilogues.py",
-    "kernels/mfma_preshuffle_pipeline.py",
-)
+MOE_COMMON = {
+    "LICENSE": GEMM_FILES["LICENSE"],
+    "kimi_fp4_moe_16384.py": "615949a8f53301c73c1eab350a5f2474475d625b25a8f6749affab46cf3956c1",
+    "kernels/__init__.py": GEMM_FILES["kernels/__init__.py"],
+    "kernels/kernels_common.py": "93536cf7039256d26b8900f65562bef1024c7d730c7f052ab476ffbd94691af3",
+    "kernels/layout_utils.py": "44b9463aef6c996c84537a87de6290e65f05d25340808594332e06c8589bdf1c",
+    "kernels/mfma_epilogues.py": "071457932daed25a3f7a5b74afe91c765c496b982ce08787521df38cf13e2bcf",
+    "kernels/mfma_preshuffle_pipeline.py": "f1e522e8cb46578e2013f2f90955f44b1eb3cd51c4fc7e1deae1169abb8aa8d5",
+}
+SOURCES = {
+    **MOE_COMMON,
+    MOE_MODULE: "2fa487e9b0047b982f71f9c1b62ea848c867e7d4833e473478e0931f20c0767c",
+}
+STOREMASK_FILES = {
+    **MOE_COMMON,
+    STOREMASK_MODULE: "9d1923ff7c7a2b0a02ef434f527478c382927f21f3001133bba82dccdbe6f2e4",
+}
+BM16_FILES = {
+    **MOE_COMMON,
+    BM16_HELPERS: "b9468e75bec79ab9831865088181a73a2eb401e1daca160f00539d30a0b00201",
+    BM16_MODULE: "2c0694866f3c1270afae380453978874cf507c3663b3afe0f92b73e4ec4ecc1f",
+}
 
 
-def _helpers(data: bytes, *, bm16=False) -> bytes:
+def _helpers(data: bytes, *, bm16=False, pointers=False) -> bytes:
     """Extract only dependencies of the all-FlyDSL module, without importing AITER.
 
     Its sibling also defines an unrelated mixed AITER/FlyDSL path. Recent AITER
@@ -68,17 +81,19 @@ def _helpers(data: bytes, *, bm16=False) -> bytes:
     text = data.decode()
     names = {"TOKEN", "MODEL_DIM", "INTER_DIM", "EXPERTS", "TOPK", "_run_compiled"}
     parts = [f"# Extracted from zigzagcai/zty_FlyDSL@{REVISION}, kimi_fp4_moe_16384.py"]
-    if bm16:
-        names.update({"_DLPACK_SAFE", "_view_safe", "_ptr_view_safe", "_barrier"})
+    if bm16 or pointers:
+        names.update({"_DLPACK_SAFE", "_view_safe", "_ptr_view_safe"})
         parts.extend(
             (
                 "from __future__ import annotations",
                 "import torch",
                 "import flydsl.compiler as flyc",
                 "import flydsl.expr as fx",
-                "from flydsl._mlir.dialects import llvm",
             )
         )
+    if bm16:
+        names.add("_barrier")
+        parts.append("from flydsl._mlir.dialects import llvm")
     for stmt in ast.parse(text).body:
         if isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Name):
             name = stmt.targets[0].id
@@ -507,53 +522,41 @@ def export(
     tuned: bool = False,
     xcd: bool = False,
     xcd_skip_padding: bool = False,
+    bm128_storemask: bool = False,
     bm16: str | None = None,
 ) -> None:
     if bm16 not in (None, "atomic", "ordered", "reviewed"):
         raise ValueError("expected atomic, ordered or reviewed BM16")
-    if sum((tuned, xcd, xcd_skip_padding, bool(bm16))) > 1:
+    if sum((tuned, xcd, xcd_skip_padding, bm128_storemask, bool(bm16))) > 1:
         raise ValueError("Choose one zty optimization")
     # Never import the checkout or execute its GPU selection or benchmark scripts.
-    names = SOURCES
-    if bm16:
-        names = tuple(name for name in SOURCES if name != MOE_MODULE) + (
-            BM16_HELPERS,
-            BM16_MODULE,
-        )
-    blobs = {
-        name: subprocess.check_output(
-            ["git", "-C", str(checkout), "cat-file", "blob", f"{REVISION}:{name}"]
-        )
-        for name in names
-    }
+    files = STOREMASK_FILES if bm128_storemask else SOURCES
+    blobs = _pinned(checkout, BM16_FILES if bm16 else files)
     shared = "kimi_fp4_moe_16384.py"
-    blobs[shared] = _helpers(blobs[shared], bm16=bool(bm16))
+    blobs[shared] = _helpers(blobs[shared], bm16=bool(bm16), pointers=bm128_storemask)
     if bm16:
         _bm16(blobs, bm16)
-    else:
-        blobs[MOE_MODULE] = _protect_lds(blobs[MOE_MODULE])
+        _write(solution, blobs)
+        return
+    module = STOREMASK_MODULE if bm128_storemask else MOE_MODULE
+    blobs[module] = _protect_lds(blobs[module])
     if tuned:
         blobs[MOE_MODULE] = _tune_gemm2(blobs[MOE_MODULE])
     if xcd or xcd_skip_padding:
         blobs[MOE_MODULE] = _xcd_candidate(
             blobs[MOE_MODULE], skip_padding=xcd_skip_padding
         )
-    solution.mkdir(parents=True)
-    for name, data in blobs.items():
-        path = solution / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-    if bm16:
-        return
-    entry = FULL_MOE if full_moe or tuned or xcd or xcd_skip_padding else SCATTER
-    (solution / "kernel.py").write_text(
+    use_full = full_moe or tuned or xcd or xcd_skip_padding or bm128_storemask
+    entry = FULL_MOE if use_full else SCATTER
+    blobs["kernel.py"] = (
         "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n"
         "# SPDX-License-Identifier: Apache-2.0\n"
         f"# Source: zigzagcai/zty_FlyDSL@{REVISION}\n"
-        "from kimi_fp4_moe_16384_opt_simplify import (\n"
+        f"from {Path(module).stem} import (\n"
         f"    {entry} as run,\n"
         ")\n"
-    )
+    ).encode()
+    _write(solution, blobs)
 
 
 def export_task(checkout: Path, task: Path) -> None:
@@ -654,6 +657,11 @@ def main(argv=None):
         help="export the second full MoE design with XCD scheduling, pipelined scales and masked GEMM2 output",
     )
     optimization.add_argument(
+        "--bm128-storemask",
+        action="store_true",
+        help="export the branch's pointer-based BM128 MoE with masked GEMM2 output stores",
+    )
+    optimization.add_argument(
         "--bm16",
         choices=("ordered", "reviewed", "atomic"),
         help="small MoE at 4..128 tokens, ordered baseline, reviewed candidate or atomic diagnostic",
@@ -702,6 +710,7 @@ def main(argv=None):
             tuned=args.tuned,
             xcd=args.xcd,
             xcd_skip_padding=args.xcd_skip_padding,
+            bm128_storemask=args.bm128_storemask,
             bm16=args.bm16,
         )
     if args.moe_task is not None:

@@ -49,9 +49,17 @@ def test_xcd_check_rejects_stale_code_or_reused_jit_keys(xcd, tmp_path):
         xcd["_keys"]((module, other, other))
 
 
-@pytest.mark.parametrize("third", [True, False])
-def test_xcd_rotates_all_execution_orders_and_compares_to_both_controls(
-    xcd, monkeypatch, third
+@pytest.mark.parametrize(
+    ("extra", "repeat", "selected"),
+    [
+        ({}, 4, 2.0),
+        ({"skip_padding": 1.0}, 2, 1.0),
+        ({"storemask": 4.0}, 2, 4.0),
+        ({"storemask": 4.0, "skip_padding": 1.0}, 1, 4.0),
+    ],
+)
+def test_xcd_rotates_all_orders_and_compares_to_each_control(
+    xcd, monkeypatch, extra, repeat, selected
 ):
     import itertools
     from collections import Counter
@@ -63,19 +71,19 @@ def test_xcd_rotates_all_execution_orders_and_compares_to_both_controls(
         return [fn] * kw["iters"]
 
     monkeypatch.setattr(xcd["hip_timer"], "time_reference", measure)
-    functions = {"baseline": 3.0, "xcd": 2.0}
-    if third:
-        functions["skip_padding"] = 1.0
+    functions = {"baseline": 3.0, "xcd": 2.0, **extra}
     result = xcd["_timings"](functions, (), "cpu", 5, True)
     for mode, graph in (("graph", True), ("eager", False)):
-        assert result["speedup"][mode] == (3 if third else 1.5)
-        if third:
-            assert result["speedup_over_xcd"][mode] == 2
-        else:
-            assert "speedup_over_xcd" not in result
+        assert result["speedup"][mode] == 3 / selected
+        for name in ("xcd", "skip_padding"):
+            key = f"speedup_over_{name}"
+            if name in functions and functions[name] != selected:
+                assert result[key][mode] == functions[name] / selected
+            else:
+                assert key not in result
         orders = Counter(itertools.batched(calls[graph], len(functions)))
         assert orders == dict.fromkeys(
-            itertools.permutations(functions.values()), 2 if third else 4
+            itertools.permutations(functions.values()), repeat
         )
 
 

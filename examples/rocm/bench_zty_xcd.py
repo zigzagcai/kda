@@ -21,13 +21,14 @@ from pathlib import Path
 
 import torch
 from bench_zty_moe import check_reference, inputs, reference
-from export_zty import FULL_MOE, MOE_MODULE
+from export_zty import FULL_MOE, MOE_MODULE, STOREMASK_MODULE
 
 from kda.harness import hip_timer, rocm
 
 BASELINE = "3ca07a244d1c697a2e17acaf9f246d8229a9c7b0c657867c5223d35bc2b226ce"
 XCD = "18530663c6da159f1e1ddac403f0155476653a7635ad949395a77e2b16335549"
 SKIP_PADDING = "b85d2c23b5bb3216e850669baf9d0c4247d4b75281e3bde6e5f53ee631daae0f"
+STOREMASK = "077e224652557c0e0a8249a58f9d3d7dfd1fac29e1f7f77550b8c585cad1b080"
 
 
 def _verify(folder, expected):
@@ -48,20 +49,27 @@ def _load(name, folder):
     return module
 
 
-def _implementations(baseline, solution, skip_padding=None):
+def _implementations(baseline, solution, skip_padding=None, storemask=None):
     _verify(baseline, BASELINE)
     _verify(solution, XCD)
     if skip_padding is not None:
         _verify(skip_padding, SKIP_PADDING)
-    # All helpers are identical. Load each implementation under a separate
-    # Python module name and verify the JIT keys before measuring it.
-    first = skip_padding or solution
+    if storemask is not None:
+        _verify(storemask, STOREMASK)
+    # Load the most complete helper module first. The pointer export adds
+    # _ptr_view_safe to the shared constants and _run_compiled.
+    first = storemask or skip_padding or solution
+    src = STOREMASK_MODULE if storemask else MOE_MODULE
     sys.path.insert(0, str(first))
-    candidate = importlib.import_module(Path(MOE_MODULE).stem)
-    if Path(candidate.__file__).resolve() != first / MOE_MODULE:
+    candidate = importlib.import_module(Path(src).stem)
+    if Path(candidate.__file__).resolve() != first / src:
         raise ValueError("unexpected FlyDSL module resolution")
     modules = {"baseline": _load("zty_baseline", baseline)}
-    if skip_padding is not None:
+    if storemask:
+        modules.update(storemask=candidate, xcd=_load("zty_xcd", solution))
+        if skip_padding:
+            modules["skip_padding"] = _load("zty_skip_padding", skip_padding)
+    elif skip_padding is not None:
         modules.update(skip_padding=candidate, xcd=_load("zty_xcd", solution))
     else:
         modules["xcd"] = candidate
@@ -108,12 +116,13 @@ def _same(actual, expected):
 
 
 def _interleaved(functions, args, device, index, balanced):
-    """Rotate the same inputs through all two- or three-way execution orders."""
-    if len(functions) not in (2, 3):
-        raise ValueError("expected two or three implementations")
+    """Exercise each possible order equally often on the same inputs."""
+    if len(functions) not in (2, 3, 4):
+        raise ValueError("expected two to four implementations")
     samples = {name: {"graph": [], "eager": []} for name in functions}
     permutations = tuple(itertools.permutations(functions))
-    for trial in range(8 if len(functions) == 2 else 12):
+    trials = {2: 8, 3: 12, 4: 24}[len(functions)]
+    for trial in range(trials):
         order = permutations[(index + trial + int(balanced)) % len(permutations)]
         modes = ["graph", "eager"]
         if (index + trial // 2) % 2:
@@ -141,9 +150,15 @@ def _interleaved(functions, args, device, index, balanced):
     return samples, medians
 
 
+def _selected(functions):
+    if "storemask" in functions:
+        return "storemask"
+    return "skip_padding" if "skip_padding" in functions else "xcd"
+
+
 def _timings(functions, args, device, index, balanced):
     samples, medians = _interleaved(functions, args, device, index, balanced)
-    selected = "skip_padding" if "skip_padding" in functions else "xcd"
+    selected = _selected(functions)
 
     def ratios(base):
         return {
@@ -155,8 +170,9 @@ def _timings(functions, args, device, index, balanced):
         "median_ms": medians,
         "speedup": ratios("baseline"),
     }
-    if selected == "skip_padding":
-        result["speedup_over_xcd"] = ratios("xcd")
+    for other in ("xcd", "skip_padding"):
+        if other in functions and other != selected:
+            result[f"speedup_over_{other}"] = ratios(other)
     return result
 
 
@@ -166,7 +182,7 @@ def _case(modules, device, index, balanced, seed_base):
     x, _, _, ids, weights, _, _ = args
     functions = {name: getattr(module, FULL_MOE) for name, module in modules.items()}
     stock = functions["baseline"]
-    selected = "skip_padding" if "skip_padding" in functions else "xcd"
+    selected = _selected(functions)
     candidate = functions[selected]
 
     def check_eager(expected):
@@ -257,6 +273,9 @@ def main():
     parser.add_argument(
         "--skip-padding", type=Path, help="third export from --xcd-skip-padding"
     )
+    parser.add_argument(
+        "--bm128-storemask", type=Path, help="compare the pointer-based BM128 export"
+    )
     parser.add_argument("--seed-base", type=int, default=95401)
     parser.add_argument("--index", type=int, default=0, choices=range(8))
     parser.add_argument("--out", type=Path, required=True)
@@ -278,6 +297,7 @@ def main():
         args.baseline.resolve(),
         args.solution.resolve(),
         args.skip_padding.resolve() if args.skip_padding else None,
+        args.bm128_storemask.resolve() if args.bm128_storemask else None,
     )
     device = torch.device("cuda:0")
     results = []
@@ -302,8 +322,12 @@ def main():
         "hip": torch.version.hip,
         "timer": hip_timer.NAME,
     }
-    if args.skip_padding:
+    if args.skip_padding or args.bm128_storemask:
         report["xcd"] = XCD
+    if args.bm128_storemask:
+        report["artifact_digest"] = STOREMASK
+        if args.skip_padding:
+            report["skip_padding"] = SKIP_PADDING
     with args.out.open("x") as stream:
         json.dump(report, stream, allow_nan=False, indent=2)
     for row in results:

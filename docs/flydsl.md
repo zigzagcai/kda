@@ -177,8 +177,25 @@ prefetches sorted row IDs for GEMM2, skips stores for padded rows and
 overlaps three scale gathers. Both XCD variants include the GEMM2 retile.
 Select a single variant. The judge always builds the synchronized baseline.
 
+`--bm128-storemask` selects the branch's
+[pointer-based BM128 implementation](https://github.com/zigzagcai/zty_FlyDSL/blob/c9e477e59005a72915c7d3b779761ee6c25bb489/kimi_fp4_moe_16384_opt_bm128_storemask.py).
+It exports `_view_safe` and `_ptr_view_safe` alongside the common helpers,
+passes global device pointers to FlyDSL and masks padded GEMM2 stores.
+It includes the same GEMM1 synchronization fix as the baseline. The
+XCD designs above were developed independently from `opt_simplify`.
+
+```bash
+"$PY" "$DEMO/export_zty.py" "$ZTY" "$WORK/masked" --bm128-storemask \
+  --atom-reference "$WORK/masked-cases"
+for mode in cuda_graph eager; do
+  "$PY" "$DEMO/judge.py" "$WORK/masked-$mode" --language flydsl --task kimi_moe \
+    --mode "$mode" --zty-checkout "$ZTY" --solution "$WORK/masked"
+done
+```
+
 The [exporter](../examples/rocm/export_zty.py) reads a fixed list of Git
-blobs, including the original license. It extracts the five constants and
+blobs, including the original license, and checks each SHA-256 before
+editing the source. It extracts the five constants and
 the execution helper required from the sibling mixed AITER implementation.
 It does not import the checkout, run the branch's benchmark scripts, choose
 GPUs or clear caches. The exported GEMM1 adds a workgroup barrier before
@@ -192,7 +209,8 @@ The source checkout stays unchanged.
 Use `--atom-reference` to export a reference package from the same pinned
 Git objects as the native judge. This option selects full MoE by default.
 For small batches, see the [ordered BM16 example](zty-bm16.md).
-The 16,384-token export also accepts `--tuned`, `--xcd` or `--xcd-skip-padding`.
+The 16,384-token export also accepts `--tuned`, `--xcd`, `--xcd-skip-padding`
+or `--bm128-storemask`.
 Choose two new, disjoint directories. Only the reference uses rewritten
 package-relative imports. This keeps helpers separate when both copies run
 in one Python process. The candidate has the same digest as a regular KDA
@@ -303,6 +321,15 @@ without recapturing. With three implementations the probe cycles through
 all six permutations twice per timing mode. The report includes each
 round of samples, ratios over the synchronized baseline and ratios over
 the first XCD candidate. The optional seed base defaults to 95401.
+
+To compare all four implementations, keep the `/skip` mount, add
+`-v "$WORK/masked:/masked:ro"` and use
+`--skip-padding /skip --bm128-storemask /masked --seed-base 618574`
+as the extra probe arguments. Repeat with `--seed-base 1380479` and
+fresh output directories. With the pointer implementation present the
+probe captures it for the replay checks, verifies the other implementations
+in eager mode and reports each control's time divided by the pointer
+implementation's time. Each timing mode uses all 24 execution orders once.
 
 ## Judge the Kimi-K3.1-Pro expert shard
 
@@ -730,6 +757,30 @@ graph outputs matched the synchronized baseline bitwise. In the one
 slower eager case the ratio over `--xcd` was 0.9993×. These incremental
 differences are small. Retest on your own workload before selecting a
 variant.
+
+### Pointer-based BM128 with masked stores
+
+On eight MI355X GPUs, two seed ranges and two routing distributions
+produced 32 comparisons per mode. Each implementation used 24 rounds
+of 21 HIP event samples after four warmups. The table gives medians of
+per-case times and medians of per-case ratios over the synchronized
+`opt_simplify` baseline. Each case used a single device and process.
+
+| Full MoE, 16,384 tokens | Graph, ms | Graph speedup | Eager, ms | Eager speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Synchronized baseline | 1.8924 | 1.000× | 1.8808 | 1.000× |
+| `--bm128-storemask` | 1.9549 | 0.969× | 1.9419 | 0.968× |
+| `--xcd` | 1.6782 | 1.129× | 1.6558 | 1.138× |
+| `--xcd-skip-padding` | 1.6629 | 1.140× | 1.6389 | 1.147× |
+
+All 128 PyTorch checks covered 2,097,152 rows in total, including changed
+inputs and both extreme route counts (1,152 and 1,533 blocks). The
+minimum cosine similarity exceeded 0.99999960 and the maximum relative
+L2 error was below 0.000893. Changed and restored inputs, expert weights
+and scale bytes all matched the synchronized implementation bitwise.
+The pointer export was slower in every timed case. Its solution digest is
+`077e224652557c0e0a8249a58f9d3d7dfd1fac29e1f7f77550b8c585cad1b080`.
+These results apply to the branch's 385-expert problem.
 
 ### Kimi-K3.1-Pro A16W4 routed shard
 
